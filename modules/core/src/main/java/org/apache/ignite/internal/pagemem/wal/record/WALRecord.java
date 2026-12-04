@@ -210,7 +210,10 @@ public abstract class WALRecord {
         @Deprecated
         MVCC_DATA_PAGE_NEW_TX_STATE_HINT_UPDATED_RECORD(51, PHYSICAL),
 
-        /** Encrypted WAL-record. */
+        /**
+         * Encrypted WAL-record. New records are written as {@link #ENCRYPTED_RECORD_V2}. The reader returns a record of this
+         * type for both formats when it has no key to decrypt the record.
+         */
         ENCRYPTED_RECORD(52, MIXED),
 
         /**
@@ -240,7 +243,11 @@ public abstract class WALRecord {
         /** Init root meta page (with flags and created version) */
         BTREE_META_PAGE_INIT_ROOT_V3(59, PHYSICAL),
 
-        /** Master key change record. */
+        /**
+         * Master key change record.
+         * @deprecated Use {@link #MASTER_KEY_CHANGE_RECORD_V2} instead.
+         */
+        @Deprecated
         MASTER_KEY_CHANGE_RECORD(60, LOGICAL),
 
         /** Record that indicates that "corrupted" flag should be removed from tracking page. */
