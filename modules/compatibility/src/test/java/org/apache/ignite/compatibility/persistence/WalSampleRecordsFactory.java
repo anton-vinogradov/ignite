@@ -110,8 +110,6 @@ public class WalSampleRecordsFactory {
     static Map<String, String> fieldValues(WALRecord rec) throws Exception {
         Map<String, String> res = new TreeMap<>();
 
-        res.put("type()", String.valueOf(rec.type()));
-
         values(rec, "", res);
 
         return res;

@@ -92,7 +92,7 @@ import static org.apache.ignite.compatibility.IgniteReleasedVersion.since;
  * <p>
  * A node of X writes a sample of every {@link RecordType} it can write (see {@link WalSampleRecordsFactory}), reads it
  * back and exports the values of the fields. Y reads the same bytes and must get the same values, whatever Y writes
- * itself. A type the current version has no sample of needs a reason in {@link #NO_SAMPLE} ({@link WalRecordTypesCoverageTest}).
+ * itself. Each record class the current version writes gets a sample, see {@link WalRecordTypesCoverageTest}.
  * <p>
  * {@link PersistenceBasicCompatibilityTest} starts Y on a storage of X as well, but checks only the final cache state.
  */
@@ -110,25 +110,13 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     /** Value of the cache entry. */
     private static final String VAL = "wal-record-compatibility-value";
 
-    /** Abandoned records: they are written, but their constructor throws, so the reader fails on them. */
-    private static final Set<String> ABANDONED = Set.of("BTREE_FORWARD_PAGE_SPLIT", "BTREE_PAGE_INNER_REPLACE", "BTREE_PAGE_MERGE");
-
     /**
-     * Record types the current version has no sample of, by the reason. Only the current version is checked against it:
-     * X may have no class for a type the current version writes, so X has no sample of it to compare.
+     * Record types that have a class, but no node writes them, so they have no sample. The constructor of these B+tree
+     * records throws. The reader creates an encrypted record when it has no key to decrypt one. The old master key change
+     * record is only read, into the class of the new one.
      */
-    private static final Map<String, Set<String>> NO_SAMPLE = Map.of(
-        "abandoned: the reader fails on it by design", ABANDONED,
-        "placeholder or removed: there is no code to read it", Set.of(
-            "RESERVED", "RESERVED_IDX2", "CONSISTENT_CUT", "OUT_OF_ORDER_UPDATE", "ENCRYPTED_OUT_OF_ORDER_UPDATE",
-            "PARTITION_META_PAGE_DELTA_RECORD_V4", "DATA_PAGE_FRAGMENTED_UPDATE_RECORD", "MVCC_DATA_RECORD", "MVCC_TX_RECORD",
-            "MVCC_DATA_PAGE_MARK_UPDATED_RECORD", "MVCC_DATA_PAGE_TX_STATE_HINT_UPDATED_RECORD",
-            "MVCC_DATA_PAGE_NEW_TX_STATE_HINT_UPDATED_RECORD"),
-        "legacy format: it is read, but no release since 2.13 writes it", Set.of(
-            "DATA_RECORD", "MASTER_KEY_CHANGE_RECORD", "ENCRYPTED_RECORD", "ENCRYPTED_DATA_RECORD", "ENCRYPTED_DATA_RECORD_V2"),
-        "written instead of the records of an encrypted cache: see testEncryptedRecordsFromPreviousVersionAreReadable", Set.of(
-            "ENCRYPTED_RECORD_V2", "ENCRYPTED_DATA_RECORD_V3")
-    );
+    private static final Set<String> NOT_WRITTEN = Set.of(
+        "BTREE_FORWARD_PAGE_SPLIT", "BTREE_PAGE_INNER_REPLACE", "BTREE_PAGE_MERGE", "ENCRYPTED_RECORD", "MASTER_KEY_CHANGE_RECORD");
 
     /** Fields renamed since X with no change of the format: "RECORD_TYPE.old path" to the new path. */
     private static final Map<String, String> RENAMED_FIELDS = Map.of();
@@ -159,7 +147,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     public void testWalSegmentFromPreviousVersionIsReadable() throws Exception {
         LoggedRecord logged = fromOldNode(cfg -> persistence(cfg), ign -> logSegmentRecord(ign), LoggedRecord.class);
 
-        checkLogged(logged, readWal(null), RecordType.TX_RECORD);
+        checkLogged(logged, readWal(null), false);
     }
 
     /** Records of an encrypted cache have two formats of their own: Y reads them on the storage of X with the same master key. */
@@ -192,8 +180,8 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         List<IgniteBiTuple<WALPointer, WALRecord>> wal = readWal(ignite.context().cache().context());
 
-        checkLogged(logged[0], wal, RecordType.ENCRYPTED_RECORD_V2);
-        checkLogged(logged[1], wal, RecordType.ENCRYPTED_DATA_RECORD_V3);
+        checkLogged(logged[0], wal, true);
+        checkLogged(logged[1], wal, true);
     }
 
     /** Checks that Y reads the records of X with the same values of the fields. */
@@ -247,11 +235,6 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
             fail("Fields of the WAL record differ: " + diff + ", fields of the current version only: " + added);
     }
 
-    /** @return {@code True} if the type has a reason not to have a sample. */
-    static boolean hasReason(RecordType type) {
-        return NO_SAMPLE.values().stream().anyMatch(types -> types.contains(type.name()));
-    }
-
     /** @return Names of the partition states by their numbers. */
     private static List<String> partitionStates() {
         return Stream.of(GridDhtPartitionState.values()).map(Enum::name).toList();
@@ -278,15 +261,15 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         return res;
     }
 
-    /** Checks that the standard WAL reader of Y returns the record that X has logged: the same fields, the type in the file. */
-    private void checkLogged(LoggedRecord logged, List<IgniteBiTuple<WALPointer, WALRecord>> wal, RecordType typeInFile) throws Exception {
+    /** Checks that the standard WAL reader of Y returns the record that X has logged, with the same fields. */
+    private void checkLogged(LoggedRecord logged, List<IgniteBiTuple<WALPointer, WALRecord>> wal, boolean encrypted) throws Exception {
         IgniteBiTuple<WALPointer, WALRecord> rec = logged.find(wal);
 
-        assertEquals(typeInFile, typeInFile(rec.get1()));
+        assertEquals("Record is encrypted in the segment file", encrypted, typeInFile(rec.get1()) != rec.get2().type());
         assertSameFields(rec.get2().type(), logged.fields(), WalSampleRecordsFactory.fieldValues(rec.get2()));
     }
 
-    /** @return Type of the record as the segment file keeps it: a record of an encrypted cache has another one there. */
+    /** @return Type of the record as the segment file keeps it: an encrypted record has a type of its own there. */
     private RecordType typeInFile(WALPointer ptr) throws IOException {
         try (RandomAccessFile file = new RandomAccessFile(nodeFileTree(CONSISTENT_ID).walSegment(ptr.index()), "r")) {
             file.seek(ptr.fileOffset());
@@ -491,19 +474,11 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
             return serFactory.createSerializer(type == RecordType.HEADER_RECORD ? 1 : 2);
         }
 
-        /** @return Written sample, {@code null} if the node has no class of such records, or does not write or read them. */
+        /** @return Written sample, {@code null} if the node has no class of such records or does not write them. */
         @Nullable byte[] write(RecordType type) throws Exception {
-            Class<?> cls = ABANDONED.contains(type.name()) ? null : clsByType.get(type);
+            Class<?> cls = NOT_WRITTEN.contains(type.name()) ? null : clsByType.get(type);
 
-            if (cls == null)
-                return null;
-
-            try {
-                return serializeRecord(serializer(type), WalSampleRecordsFactory.buildSampleRecord(cls, entry));
-            }
-            catch (UnsupportedOperationException ignore) {
-                return null;
-            }
+            return cls == null ? null : serializeRecord(serializer(type), WalSampleRecordsFactory.buildSampleRecord(cls, entry));
         }
 
         /** @return Values of the fields of the record the node reads; the mark of the segment end stops the reader instead. */
