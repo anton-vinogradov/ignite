@@ -92,7 +92,7 @@ import static org.apache.ignite.compatibility.IgniteReleasedVersion.since;
  * <p>
  * A node of X writes a sample of every {@link RecordType} it can write (see {@link WalSampleRecordsFactory}), reads it
  * back and exports the values of the fields. Y reads the same bytes and must get the same values, whatever Y writes
- * itself. A type without a sample needs a reason in {@link #NO_SAMPLE}, on X and on Y ({@link WalRecordTypesCoverageTest}).
+ * itself. A type the current version has no sample of needs a reason in {@link #NO_SAMPLE} ({@link WalRecordTypesCoverageTest}).
  * <p>
  * {@link PersistenceBasicCompatibilityTest} starts Y on a storage of X as well, but checks only the final cache state.
  */
@@ -113,7 +113,10 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     /** Abandoned records: they are written, but their constructor throws, so the reader fails on them. */
     private static final Set<String> ABANDONED = Set.of("BTREE_FORWARD_PAGE_SPLIT", "BTREE_PAGE_INNER_REPLACE", "BTREE_PAGE_MERGE");
 
-    /** Record types without a sample by the reason, for X and Y alike. */
+    /**
+     * Record types the current version has no sample of, by the reason. Only the current version is checked against it:
+     * X may have no class for a type the current version writes, so X has no sample of it to compare.
+     */
     private static final Map<String, Set<String>> NO_SAMPLE = Map.of(
         "abandoned: the reader fails on it by design", ABANDONED,
         "placeholder or removed: there is no code to read it", Set.of(
@@ -293,7 +296,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     }
 
     /** @return Writer of the sample records of the node. */
-    static SampleWriter sampleWriter(IgniteEx ignite) throws Exception {
+    private static SampleWriter sampleWriter(IgniteEx ignite) throws Exception {
         ignite.getOrCreateCache(CACHE_NAME);
 
         return new SampleWriter(WalSampleRecordsFactory.recordClasses(), dataEntry(ignite),
@@ -317,7 +320,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     }
 
     /** @return Record as written to a WAL segment. */
-    static byte[] serializeRecord(RecordSerializer ser, WALRecord rec) throws IgniteCheckedException {
+    private static byte[] serializeRecord(RecordSerializer ser, WALRecord rec) throws IgniteCheckedException {
         int size = ser.size(rec);
 
         rec.size(size);
@@ -333,7 +336,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     }
 
     /** @return Record read from its written form. */
-    static WALRecord readRecord(byte[] written, RecordSerializer ser) throws Exception {
+    private static WALRecord readRecord(byte[] written, RecordSerializer ser) throws Exception {
         File file = File.createTempFile("wal-record-compat-", ".wal");
 
         try {
@@ -427,7 +430,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     }
 
     /** @return Sample records of all types the node writes, with the fields it reads back from them. */
-    private static WalRecordsExport writeSampleRecords(IgniteEx ignite) throws Exception {
+    static WalRecordsExport writeSampleRecords(IgniteEx ignite) throws Exception {
         SampleWriter writer = sampleWriter(ignite);
 
         Map<Integer, byte[]> records = new TreeMap<>();
@@ -441,11 +444,6 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
                 if (written != null) {
                     fields.put(type.index(), writer.readFields(type, written));
                     records.put(type.index(), written);
-                }
-                // Otherwise the type silently drops out of the comparison.
-                else if (!hasReason(type)) {
-                    errors.put(type.name(), "no sample and no reason in NO_SAMPLE: " +
-                        (writer.clsByType().containsKey(type) ? "the writer refuses such records" : "no class of such records"));
                 }
             }
             catch (Throwable e) {
@@ -487,7 +485,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     }
 
     /** Writes and reads sample records with the serializers of a node. */
-    record SampleWriter(Map<RecordType, Class<?>> clsByType, DataEntry entry, RecordSerializerFactoryImpl serFactory) {
+    private record SampleWriter(Map<RecordType, Class<?>> clsByType, DataEntry entry, RecordSerializerFactoryImpl serFactory) {
         /** @return Serializer: only the first version writes header records. */
         RecordSerializer serializer(RecordType type) throws IgniteCheckedException {
             return serFactory.createSerializer(type == RecordType.HEADER_RECORD ? 1 : 2);
