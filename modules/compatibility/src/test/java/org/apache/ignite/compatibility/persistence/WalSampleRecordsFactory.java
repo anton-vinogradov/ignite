@@ -67,6 +67,9 @@ public class WalSampleRecordsFactory {
     /** Root package of the product. */
     private static final String IGNITE_PKG = "org.apache.ignite.";
 
+    /** Path of the record type among the values of the fields: two records with the same fields may do different things. */
+    static final String TYPE = "type()";
+
     /** IO of the rows of B+tree records: a fixed version, the latest one may differ between the versions. */
     private static final BPlusIO<?> ROW_IO = DataInnerIO.VERSIONS.forVersion(1);
 
@@ -109,6 +112,8 @@ public class WalSampleRecordsFactory {
     /** @return Values of the fields of the record by the path of a field. */
     static Map<String, String> fieldValues(WALRecord rec) throws Exception {
         Map<String, String> res = new TreeMap<>();
+
+        res.put(TYPE, String.valueOf(rec.type()));
 
         values(rec, "", res);
 

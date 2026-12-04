@@ -21,7 +21,6 @@ import java.io.File;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
-import java.io.RandomAccessFile;
 import java.io.Serializable;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -121,6 +120,9 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     /** Fields renamed since X with no change of the format: "RECORD_TYPE.old path" to the new path. */
     private static final Map<String, String> RENAMED_FIELDS = Map.of();
 
+    /** Types whose bytes the current reader reads into a record of another type with the same data: the type of X to the new one. */
+    private static final Map<String, String> READ_AS = Map.of();
+
     /** Files a node of X exports its results to. */
     @Rule public final TemporaryFolder tmp = new TemporaryFolder();
 
@@ -147,10 +149,13 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     public void testWalSegmentFromPreviousVersionIsReadable() throws Exception {
         LoggedRecord logged = fromOldNode(cfg -> persistence(cfg), ign -> logSegmentRecord(ign), LoggedRecord.class);
 
-        checkLogged(logged, readWal(null), false);
+        checkLogged(logged, readWal(null));
     }
 
-    /** Records of an encrypted cache have two formats of their own: Y reads them on the storage of X with the same master key. */
+    /**
+     * Records of an encrypted cache have two formats of their own: Y reads them on the storage of X with the same master key.
+     * Without the keys, the reader gets other fields: the records are encrypted in the segment.
+     */
     @Test
     public void testEncryptedRecordsFromPreviousVersionAreReadable() throws Exception {
         String keyStorePath = AbstractEncryptionTest.KEYSTORE_PATH;
@@ -179,9 +184,15 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         assertEquals(VAL, ignite.cache(CACHE_NAME).get(KEY));
 
         List<IgniteBiTuple<WALPointer, WALRecord>> wal = readWal(ignite.context().cache().context());
+        List<IgniteBiTuple<WALPointer, WALRecord>> walWithoutKeys = readWal(null);
 
-        checkLogged(logged[0], wal, true);
-        checkLogged(logged[1], wal, true);
+        for (LoggedRecord rec : logged) {
+            checkLogged(rec, wal);
+
+            Map<String, String> fieldsWithoutKeys = WalSampleRecordsFactory.fieldValues(rec.find(walWithoutKeys).get2());
+
+            assertFalse("Record is readable without the encryption keys", rec.fields().equals(fieldsWithoutKeys));
+        }
     }
 
     /** Checks that Y reads the records of X with the same values of the fields. */
@@ -226,9 +237,10 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         expected.forEach((path, val) -> {
             String curPath = RENAMED_FIELDS.getOrDefault(type + "." + path, path);
+            String curVal = path.equals(WalSampleRecordsFactory.TYPE) ? READ_AS.getOrDefault(val, val) : val;
 
-            if (!val.equals(added.remove(curPath)))
-                diff.add(path + " [expected=" + val + ", actual=" + actual.getOrDefault(curPath, "no such field") + ']');
+            if (!curVal.equals(added.remove(curPath)))
+                diff.add(path + " [expected=" + curVal + ", actual=" + actual.getOrDefault(curPath, "no such field") + ']');
         });
 
         if (!diff.isEmpty())
@@ -262,20 +274,10 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     }
 
     /** Checks that the standard WAL reader of Y returns the record that X has logged, with the same fields. */
-    private void checkLogged(LoggedRecord logged, List<IgniteBiTuple<WALPointer, WALRecord>> wal, boolean encrypted) throws Exception {
+    private void checkLogged(LoggedRecord logged, List<IgniteBiTuple<WALPointer, WALRecord>> wal) throws Exception {
         IgniteBiTuple<WALPointer, WALRecord> rec = logged.find(wal);
 
-        assertEquals("Record is encrypted in the segment file", encrypted, typeInFile(rec.get1()) != rec.get2().type());
         assertSameFields(rec.get2().type(), logged.fields(), WalSampleRecordsFactory.fieldValues(rec.get2()));
-    }
-
-    /** @return Type of the record as the segment file keeps it: an encrypted record has a type of its own there. */
-    private RecordType typeInFile(WALPointer ptr) throws IOException {
-        try (RandomAccessFile file = new RandomAccessFile(nodeFileTree(CONSISTENT_ID).walSegment(ptr.index()), "r")) {
-            file.seek(ptr.fileOffset());
-
-            return RecordType.fromIndex(file.read() - 1);
-        }
     }
 
     /** @return Writer of the sample records of the node. */
