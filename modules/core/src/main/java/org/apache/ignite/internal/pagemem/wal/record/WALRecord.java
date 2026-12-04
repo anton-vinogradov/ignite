@@ -103,18 +103,21 @@ public abstract class WALRecord {
         BTREE_PAGE_REMOVE(19, PHYSICAL),
 
         /** */
+        @Deprecated
         BTREE_PAGE_INNER_REPLACE(20, PHYSICAL),
 
         /** */
         BTREE_FIX_REMOVE_ID(21, PHYSICAL),
 
         /** */
+        @Deprecated
         BTREE_FORWARD_PAGE_SPLIT(22, PHYSICAL),
 
         /** */
         BTREE_EXISTING_PAGE_SPLIT(23, PHYSICAL),
 
         /** */
+        @Deprecated
         BTREE_PAGE_MERGE(24, PHYSICAL),
 
         /** */
