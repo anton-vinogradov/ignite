@@ -89,9 +89,10 @@ import static org.apache.ignite.compatibility.IgniteReleasedVersion.since;
 /**
  * Checks that WAL records written by a released version (X) are read by the current code (Y) with the same fields.
  * <p>
- * A node of X writes a sample of every {@link RecordType} it can write (see {@link WalSampleRecordsFactory}), reads it
- * back and exports the values of the fields. Y reads the same bytes and must get the same values, whatever Y writes
- * itself. Each record class the current version writes gets a sample, see {@link WalRecordTypesCoverageTest}.
+ * A node of X writes a sample of every {@link RecordType} it can write (see {@link WalSampleRecordsFactory}) with the
+ * serializer version of its WAL, reads it back and exports the values of the fields. Y reads the same bytes with the same
+ * serializer version and must get the same values, whatever Y writes itself. Each record class the current version writes
+ * gets a sample, see {@link WalRecordTypesCoverageTest}.
  * <p>
  * {@link PersistenceBasicCompatibilityTest} starts Y on a storage of X as well, but checks only the final cache state.
  */
@@ -108,6 +109,12 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
     /** Value of the cache entry. */
     private static final String VAL = "wal-record-compatibility-value";
+
+    /** State of the transaction record that X logs into a segment. */
+    private static final TransactionState TX_STATE = TransactionState.PREPARED;
+
+    /** Time of the transaction record that X logs into a segment. */
+    private static final long TX_TIME = 1_000L;
 
     /**
      * Record types that have a class, but no node writes them, so they have no sample. The constructor of these B+tree
@@ -139,9 +146,9 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     /** @throws Exception If failed. */
     @Test
     public void testWalRecordsFromPreviousVersionAreReadable() throws Exception {
-        WalRecordsExport export = fromOldNode(cfg -> {}, ign -> writeSampleRecords(ign), WalRecordsExport.class);
+        WalRecordsExport export = fromOldNode(cfg -> persistence(cfg), ign -> writeSampleRecords(ign), WalRecordsExport.class);
 
-        verifyRecords(export, sampleWriter(startGrid(0)));
+        verifyRecords(export, sampleWriter(startGrid(0), export.serVer()));
     }
 
     /** The standard WAL reader of Y reads a record with known fields from a segment written by X. */
@@ -149,7 +156,11 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     public void testWalSegmentFromPreviousVersionIsReadable() throws Exception {
         LoggedRecord logged = fromOldNode(cfg -> persistence(cfg), ign -> logSegmentRecord(ign), LoggedRecord.class);
 
-        checkLogged(logged, readWal(null));
+        TxRecord rec = (TxRecord)checkLogged(logged, readWal(null));
+
+        // A field that the readers of X and Y both lose passes the comparison of the readers.
+        assertEquals("Transaction state", TX_STATE, rec.state());
+        assertEquals("Transaction time", TX_TIME, rec.timestamp());
     }
 
     /**
@@ -218,7 +229,8 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
             }
         }
 
-        log.info("WAL records of the previous version are read [version=" + ver + ", types=" + export.records().size() + ']');
+        log.info("WAL records of the previous version are read [version=" + ver + ", serializerVersion=" + export.serVer() +
+            ", types=" + export.records().size() + ']');
 
         // Records keep the number of a state, so each number must mean the same state: only new ones may be added.
         List<String> states = partitionStates();
@@ -253,7 +265,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     }
 
     /** Makes the node persistent. */
-    private static void persistence(IgniteConfiguration cfg) {
+    static void persistence(IgniteConfiguration cfg) {
         cfg.setConsistentId(CONSISTENT_ID);
         cfg.setDataStorageConfiguration(new DataStorageConfiguration()
             .setDefaultDataRegionConfiguration(new DataRegionConfiguration().setPersistenceEnabled(true)));
@@ -273,19 +285,21 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         return res;
     }
 
-    /** Checks that the standard WAL reader of Y returns the record that X has logged, with the same fields. */
-    private void checkLogged(LoggedRecord logged, List<IgniteBiTuple<WALPointer, WALRecord>> wal) throws Exception {
-        IgniteBiTuple<WALPointer, WALRecord> rec = logged.find(wal);
+    /** @return Record that the standard WAL reader of Y returns for the record X has logged: it has the fields X reads. */
+    private WALRecord checkLogged(LoggedRecord logged, List<IgniteBiTuple<WALPointer, WALRecord>> wal) throws Exception {
+        WALRecord rec = logged.find(wal).get2();
 
-        assertSameFields(rec.get2().type(), logged.fields(), WalSampleRecordsFactory.fieldValues(rec.get2()));
+        assertSameFields(rec.type(), logged.fields(), WalSampleRecordsFactory.fieldValues(rec));
+
+        return rec;
     }
 
-    /** @return Writer of the sample records of the node. */
-    private static SampleWriter sampleWriter(IgniteEx ignite) throws Exception {
+    /** @return Writer of the sample records of the node with the serializer version. */
+    private static SampleWriter sampleWriter(IgniteEx ignite, int serVer) throws Exception {
         ignite.getOrCreateCache(CACHE_NAME);
 
         return new SampleWriter(WalSampleRecordsFactory.recordClasses(), dataEntry(ignite),
-            new RecordSerializerFactoryImpl(ignite.context().cache().context()));
+            new RecordSerializerFactoryImpl(ignite.context().cache().context()), serVer);
     }
 
     /** @return Entry of a data record: only a node can create the cache objects, with the test cache. */
@@ -377,7 +391,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         }
     }
 
-    /** @return Position of the record that is logged into the WAL of the node, with the values of its fields. */
+    /** @return Position of the record logged into the WAL of the node, with the fields the node reads: the format may drop some. */
     private static LoggedRecord logRecord(IgniteEx ignite, WALRecord rec) throws Exception {
         GridCacheSharedContext<?, ?> cctx = ignite.context().cache().context();
 
@@ -385,15 +399,15 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         cctx.wal().flush(ptr, true);
 
-        return new LoggedRecord(ptr.index(), ptr.fileOffset(), WalSampleRecordsFactory.fieldValues(rec));
+        return new LoggedRecord(ptr.index(), ptr.fileOffset(), WalSampleRecordsFactory.fieldValues(cctx.wal().read(ptr)));
     }
 
     /** @return Transaction record that is logged into the WAL of the node. */
     private static LoggedRecord logSegmentRecord(IgniteEx ignite) throws Exception {
         ignite.cluster().state(ClusterState.ACTIVE);
 
-        return logRecord(ignite, new TxRecord(TransactionState.PREPARED, new GridCacheVersion(2, 3L, 4, 5),
-            new GridCacheVersion(6, 7L, 8, 9), Map.of((short)1, List.of((short)2, (short)3)), 1_000L));
+        return logRecord(ignite, new TxRecord(TX_STATE, new GridCacheVersion(2, 3L, 4, 5),
+            new GridCacheVersion(6, 7L, 8, 9), Map.of((short)1, List.of((short)2, (short)3)), TX_TIME));
     }
 
     /** @return Records that are logged for an encrypted cache: the state of a partition and an update of an entry. */
@@ -414,9 +428,13 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         return res;
     }
 
-    /** @return Sample records of all types the node writes, with the fields it reads back from them. */
+    /** @return Sample records of all types the persistent node writes, with the fields it reads back from them. */
     static WalRecordsExport writeSampleRecords(IgniteEx ignite) throws Exception {
-        SampleWriter writer = sampleWriter(ignite);
+        ignite.cluster().state(ClusterState.ACTIVE);
+
+        int serVer = ignite.context().cache().context().wal().serializerVersion();
+
+        SampleWriter writer = sampleWriter(ignite, serVer);
 
         Map<Integer, byte[]> records = new TreeMap<>();
         Map<Integer, Map<String, String>> fields = new TreeMap<>();
@@ -438,7 +456,8 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
             }
         }
 
-        return new WalRecordsExport(ignite.cluster().localNode().version().toString(), records, fields, partitionStates(), errors);
+        return new WalRecordsExport(ignite.cluster().localNode().version().toString(), serVer, records, fields, partitionStates(),
+            errors);
     }
 
     /** Action on a node of X: it is sent to the node, so it is serializable. */
@@ -447,16 +466,20 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         Object run(IgniteEx ignite) throws Exception;
     }
 
-    /** Export of a node of X: written records and the fields read from them by type index, partition states, failures by type. */
+    /**
+     * Export of a node of X: the serializer version of its WAL, written records and the fields read from them by type index,
+     * partition states, failures by type.
+     */
     public record WalRecordsExport(
         String ver,
+        int serVer,
         Map<Integer, byte[]> records,
         Map<Integer, Map<String, String>> fields,
         List<String> partStates,
         Map<String, String> errors
     ) implements Serializable {}
 
-    /** Position of a record logged into the WAL of X, with the values of the fields of the record. */
+    /** Position of a record logged into the WAL of X, with the values of the fields X reads from it. */
     private record LoggedRecord(long idx, int off, Map<String, String> fields) implements Serializable {
         /** @return The record with its position among the records read from the WAL. */
         IgniteBiTuple<WALPointer, WALRecord> find(List<IgniteBiTuple<WALPointer, WALRecord>> wal) {
@@ -470,10 +493,15 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     }
 
     /** Writes and reads sample records with the serializers of a node. */
-    private record SampleWriter(Map<RecordType, Class<?>> clsByType, DataEntry entry, RecordSerializerFactoryImpl serFactory) {
+    private record SampleWriter(
+        Map<RecordType, Class<?>> clsByType,
+        DataEntry entry,
+        RecordSerializerFactoryImpl serFactory,
+        int serVer
+    ) {
         /** @return Serializer: only the first version writes header records. */
         RecordSerializer serializer(RecordType type) throws IgniteCheckedException {
-            return serFactory.createSerializer(type == RecordType.HEADER_RECORD ? 1 : 2);
+            return serFactory.createSerializer(type == RecordType.HEADER_RECORD ? 1 : serVer);
         }
 
         /** @return Written sample, {@code null} if the node has no class of such records or does not write them. */

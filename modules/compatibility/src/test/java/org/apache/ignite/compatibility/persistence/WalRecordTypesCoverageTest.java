@@ -18,9 +18,11 @@
 package org.apache.ignite.compatibility.persistence;
 
 import org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.WalRecordsExport;
+import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Test;
 
+import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.persistence;
 import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.writeSampleRecords;
 
 /**
@@ -28,16 +30,36 @@ import static org.apache.ignite.compatibility.persistence.WalRecordSerialization
  * a new class of records fails the test if its sample cannot be written and read back.
  */
 public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
+    /** {@inheritDoc} */
+    @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
+        IgniteConfiguration cfg = super.getConfiguration(igniteInstanceName);
+
+        persistence(cfg);
+
+        return cfg;
+    }
+
+    /** {@inheritDoc} */
+    @Override protected void beforeTest() throws Exception {
+        super.beforeTest();
+
+        cleanPersistenceDir();
+    }
+
+    /** {@inheritDoc} */
+    @Override protected void afterTest() throws Exception {
+        stopAllGrids();
+
+        cleanPersistenceDir();
+
+        super.afterTest();
+    }
+
     /** Each class of records the current version writes has a sample that is written and read back. */
     @Test
     public void testAllRecordTypesAreCovered() throws Exception {
-        try {
-            WalRecordsExport export = writeSampleRecords(startGrid(0));
+        WalRecordsExport export = writeSampleRecords(startGrid(0));
 
-            assertTrue("WAL record types are not covered: " + export.errors(), export.errors().isEmpty());
-        }
-        finally {
-            stopAllGrids();
-        }
+        assertTrue("WAL record types are not covered: " + export.errors(), export.errors().isEmpty());
     }
 }
