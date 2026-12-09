@@ -206,7 +206,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     /** Records of an encrypted cache: read with the keys, encrypted entries not readable without them. */
     @Test
     public void testOldEncryptedRecordsReadByCurrent() throws Exception {
-        LoggedRecord[] logged = fromOldNode(
+        EncryptedRecords logged = fromOldNode(
             WalRecordSerializationCompatibilityTest::encrypted,
             WalRecordSerializationCompatibilityTest::logEncryptedRecords
         );
@@ -221,29 +221,31 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         GridCacheSharedContext<?, ?> cctx = cur.context().cache().context();
 
-        for (LoggedRecord rec : logged) {
-            assertSameFields(rec.fields(), WalSampleRecordsFactory.fields(readWalAt(rec, cctx)));
+        assertSameFields(logged.partState().fields(), WalSampleRecordsFactory.fields(readWalAt(logged.partState(), cctx)));
+        assertSameFields(logged.data().fields(), WalSampleRecordsFactory.fields(readWalAt(logged.data(), cctx)));
 
-            WALRecord withoutKeys = readWalAt(rec, null);
+        EncryptedRecord partStateWithoutKeys = (EncryptedRecord)readWalAt(logged.partState(), null);
 
-            if (withoutKeys instanceof DataRecord dataRec) {
-                assertEquals(4, dataRec.entryCount());
-                assertNull(dataRec.get(0).key());
-                assertNull(dataRec.get(0).value());
-                assertNull(dataRec.get(1).key());
-                assertNull(dataRec.get(1).value());
-                assertEquals(KEY, ((UnwrapDataEntry)dataRec.get(2)).unwrappedKey());
-                assertEquals(VAL, ((UnwrapDataEntry)dataRec.get(2)).unwrappedValue());
-                assertEquals(KEY, ((UnwrapDataEntry)dataRec.get(3)).unwrappedKey());
-                assertNull(dataRec.get(3).value());
-            }
-            else {
-                EncryptedRecord encRec = (EncryptedRecord)withoutKeys;
+        assertEquals(CU.cacheId(CACHE_NAME), partStateWithoutKeys.groupId());
+        assertEquals(RecordType.PART_META_UPDATE_STATE, partStateWithoutKeys.plainRecordType());
 
-                assertEquals(CU.cacheId(CACHE_NAME), encRec.groupId());
-                assertEquals(RecordType.PART_META_UPDATE_STATE, encRec.plainRecordType());
-            }
-        }
+        DataRecord dataWithoutKeys = (DataRecord)readWalAt(logged.data(), null);
+
+        assertEquals(4, dataWithoutKeys.entryCount());
+
+        DataEntry encUpdate = dataWithoutKeys.get(0);
+        DataEntry encDelete = dataWithoutKeys.get(1);
+        UnwrapDataEntry plainUpdate = (UnwrapDataEntry)dataWithoutKeys.get(2);
+        UnwrapDataEntry plainDelete = (UnwrapDataEntry)dataWithoutKeys.get(3);
+
+        assertNull(encUpdate.key());
+        assertNull(encUpdate.value());
+        assertNull(encDelete.key());
+        assertNull(encDelete.value());
+        assertEquals(KEY, plainUpdate.unwrappedKey());
+        assertEquals(VAL, plainUpdate.unwrappedValue());
+        assertEquals(KEY, plainDelete.unwrappedKey());
+        assertNull(plainDelete.value());
     }
 
     /** @return A record of each writable class, serialized and read back by the node. */
@@ -292,8 +294,8 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
             Map.of((short)1, List.of((short)2, (short)3)), TX_TIME));
     }
 
-    /** @return Positions of the records logged for an encrypted cache. */
-    private static LoggedRecord[] logEncryptedRecords(IgniteEx node) throws Exception {
+    /** @return Positions of the partition state and mixed data records logged for an encrypted cache. */
+    private static EncryptedRecords logEncryptedRecords(IgniteEx node) throws Exception {
         node.cluster().state(ClusterState.ACTIVE);
 
         node.getOrCreateCache(new CacheConfiguration<>(CACHE_NAME).setEncryptionEnabled(true));
@@ -303,10 +305,10 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         entries.addAll(dataEntries(node, PLAIN_CACHE_NAME));
 
-        LoggedRecord[] res = {
+        EncryptedRecords res = new EncryptedRecords(
             logToWal(node, new PartitionMetaStateRecord(CU.cacheId(CACHE_NAME), 1, OWNING, 0)),
             logToWal(node, new DataRecord(entries, 1_000L))
-        };
+        );
 
         // The remote JVM is killed on stop; a checkpoint lets the current node load keys from metastorage without replaying synthetic WAL.
         node.context().cache().context().database().waitForCheckpoint("WAL compatibility test");
@@ -543,4 +545,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
     /** Position of a logged record and its fields. */
     private record LoggedRecord(long idx, int off, Map<String, String> fields) implements Serializable {}
+
+    /** Positions of the two records logged in {@link #logEncryptedRecords}. */
+    private record EncryptedRecords(LoggedRecord partState, LoggedRecord data) implements Serializable {}
 }
