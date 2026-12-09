@@ -42,8 +42,11 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.ignite.IgniteException;
+import org.apache.ignite.configuration.DataStorageConfiguration;
 import org.apache.ignite.internal.pagemem.wal.record.CacheState;
 import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
+import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
+import org.apache.ignite.internal.pagemem.wal.record.PageSnapshot;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
 import org.apache.ignite.internal.processors.cache.CacheObject;
@@ -56,27 +59,24 @@ import org.apache.ignite.lang.IgniteBiTuple;
 import org.apache.ignite.lang.IgniteProductVersion;
 import org.jetbrains.annotations.Nullable;
 
-/** Creates a WAL record of each class with every field set, and lists the field values of a record. */
+/** Discovers WAL record classes, creates a sample record with every field set, and lists the field values of a record. */
 public class WalSampleRecordsFactory {
     /** Ignite package. */
-    private static final String IGNITE_PKG = "org.apache.ignite.";
+    static final String IGNITE_PKG = "org.apache.ignite.";
 
     /** Key of the record type among the field values. */
     static final String TYPE = "type()";
 
-    /** Types of the record classes that no node writes. */
-    static final Set<String> NOT_WRITTEN = Set.of(
-        "BTREE_FORWARD_PAGE_SPLIT", "BTREE_PAGE_INNER_REPLACE", "BTREE_PAGE_MERGE", "ENCRYPTED_RECORD", "MASTER_KEY_CHANGE_RECORD");
-
-    /** IO of B+tree rows. */
+    /** IO of B+tree rows: a fixed version, as the latest one may differ between releases. */
     private static final BPlusIO<?> ROW_IO = DataInnerIO.VERSIONS.forVersion(1);
 
     /** Size of a collection. */
     private static final int ELEM_CNT = 2;
 
-    /** @return Record classes that a node writes, by type. */
-    static Map<RecordType, Class<?>> recordClasses() throws Exception {
-        Map<RecordType, Class<?>> res = new EnumMap<>(RecordType.class);
+    /** @return Concrete WAL record classes of the running version, by type. */
+    @SuppressWarnings("unchecked")
+    static Map<RecordType, Class<? extends WALRecord>> recordClasses() throws Exception {
+        Map<RecordType, Class<? extends WALRecord>> res = new EnumMap<>(RecordType.class);
 
         for (String clsName : classNames()) {
             Class<?> cls = Class.forName(clsName, false, WALRecord.class.getClassLoader());
@@ -84,20 +84,30 @@ public class WalSampleRecordsFactory {
             if (!WALRecord.class.isAssignableFrom(cls) || Modifier.isAbstract(cls.getModifiers()))
                 continue;
 
-            RecordType type = ((WALRecord)GridUnsafe.allocateInstance(cls)).type();
+            Class<? extends WALRecord> recCls = (Class<? extends WALRecord>)cls;
+
+            RecordType type = ((WALRecord)GridUnsafe.allocateInstance(recCls)).type();
 
             // Stubs and wrappers have no type.
-            if (type == null || NOT_WRITTEN.contains(type.name()))
+            if (type == null)
                 continue;
 
-            res.put(type, cls);
+            Class<? extends WALRecord> prev = res.put(type, recCls);
+
+            if (prev != null) {
+                throw new IgniteException("Several classes of WAL records of one type [type=" + type +
+                    ", classes=" + prev.getName() + ", " + recCls.getName() + ']');
+            }
         }
+
+        if (res.isEmpty())
+            throw new IgniteException("No classes of WAL records are found");
 
         return res;
     }
 
-    /** @return Record with every field set; {@code entries} go into data records. */
-    static WALRecord create(Class<?> cls, List<DataEntry> entries) throws Exception {
+    /** @return Sample record with every field set; {@code entries} go into data records. */
+    static WALRecord create(Class<? extends WALRecord> cls, List<DataEntry> entries) throws Exception {
         return (WALRecord)fill(GridUnsafe.allocateInstance(cls), null, entries);
     }
 
@@ -112,7 +122,7 @@ public class WalSampleRecordsFactory {
         return res;
     }
 
-    /** @return Names of the classes located with {@link WALRecord}. */
+    /** @return Names of the Ignite classes located with {@link WALRecord}. */
     private static List<String> classNames() throws Exception {
         Path src = Paths.get(WALRecord.class.getProtectionDomain().getCodeSource().getLocation().toURI());
 
@@ -124,18 +134,18 @@ public class WalSampleRecordsFactory {
             try (Stream<Path> files = Files.walk(root)) {
                 return files
                     .map(file -> root.relativize(file).toString().replace(root.getFileSystem().getSeparator(), "."))
-                    .filter(name -> name.endsWith(ext))
+                    .filter(name -> name.startsWith(IGNITE_PKG) && name.endsWith(ext))
                     .map(name -> name.substring(0, name.length() - ext.length()))
                     .collect(Collectors.toList());
             }
         }
     }
 
-    /** @return Instance fields, except the ones of {@link WALRecord} itself. */
-    private static List<Field> instanceFields(Object obj) {
+    /** @return Instance fields of the class hierarchy, except the ones of {@link WALRecord} itself. */
+    static List<Field> instanceFields(Class<?> startCls) {
         List<Field> res = new ArrayList<>();
 
-        for (Class<?> cls = obj.getClass(); cls != WALRecord.class && cls != Object.class; cls = cls.getSuperclass()) {
+        for (Class<?> cls = startCls; cls != WALRecord.class && cls != Object.class; cls = cls.getSuperclass()) {
             for (Field fld : cls.getDeclaredFields()) {
                 if (!Modifier.isStatic(fld.getModifiers())) {
                     fld.setAccessible(true);
@@ -150,18 +160,18 @@ public class WalSampleRecordsFactory {
 
     /** @return The object with every field set. */
     private static Object fill(Object obj, @Nullable String path, List<DataEntry> entries) throws Exception {
-        for (Field fld : instanceFields(obj)) {
+        for (Field fld : instanceFields(obj.getClass())) {
             String fldPath = (path == null ? fld.getDeclaringClass().getSimpleName() : path) + '.' + fld.getName();
 
-            fld.set(obj, value(fld.getGenericType(), fldPath, entries));
+            fld.set(obj, value(fld.getGenericType(), fldPath, obj, entries));
         }
 
         return obj;
     }
 
-    /** @return Non-default value of the type. */
-    private static Object value(Type type, String path, List<DataEntry> entries) throws Exception {
-        if (type instanceof ParameterizedType paramType) {
+    /** @return Non-default value of the field type. */
+    private static Object value(Type fldType, String path, Object owner, List<DataEntry> entries) throws Exception {
+        if (fldType instanceof ParameterizedType paramType) {
             Class<?> raw = (Class<?>)paramType.getRawType();
             Type[] args = paramType.getActualTypeArguments();
 
@@ -169,7 +179,7 @@ public class WalSampleRecordsFactory {
                 Map<Object, Object> map = new HashMap<>();
 
                 for (int i = 0; i < ELEM_CNT; i++)
-                    map.put(value(args[0], path + ".key" + i, entries), value(args[1], path + ".val" + i, entries));
+                    map.put(value(args[0], path + ".key" + i, owner, entries), value(args[1], path + ".val" + i, owner, entries));
 
                 return map;
             }
@@ -178,37 +188,41 @@ public class WalSampleRecordsFactory {
                 Collection<Object> col = raw == Set.class ? new HashSet<>() : new ArrayList<>();
 
                 for (int i = 0; i < ELEM_CNT; i++)
-                    col.add(value(args[0], path + ".elem" + i, entries));
+                    col.add(value(args[0], path + ".elem" + i, owner, entries));
 
                 return col;
             }
 
             if (IgniteBiTuple.class.isAssignableFrom(raw)) {
                 return raw.getConstructor(Object.class, Object.class)
-                    .newInstance(value(args[0], path + ".1", entries), value(args[1], path + ".2", entries));
+                    .newInstance(value(args[0], path + ".1", owner, entries), value(args[1], path + ".2", owner, entries));
             }
 
-            type = raw;
+            fldType = raw;
         }
 
-        Class<?> cls = (Class<?>)type;
+        if (!(fldType instanceof Class<?> cls))
+            throw new IgniteException("No value for a field of such type [field=" + path + ", type=" + fldType + ']');
 
         long seed = Integer.toUnsignedLong(path.hashCode());
 
-        if (cls == boolean.class)
+        if (cls == boolean.class || cls == Boolean.class)
             return true;
 
         // Small: may be an ordinal.
         if (cls == byte.class || cls == Byte.class)
             return (byte)(1 + seed % 3);
 
-        if (cls == Short.class)
+        if (cls == short.class || cls == Short.class)
             return (short)(1 + seed % 1_000);
 
-        if (cls == int.class || cls == Integer.class)
-            return (int)(1 + seed % 10_000);
+        if (cls == int.class || cls == Integer.class) {
+            return owner instanceof PageSnapshot && path.endsWith(".realPageSize")
+                ? DataStorageConfiguration.DFLT_PAGE_SIZE
+                : (int)(1 + seed % 10_000);
+        }
 
-        if (cls == long.class)
+        if (cls == long.class || cls == Long.class)
             return 1 + seed % 1_000_000;
 
         if (cls == String.class)
@@ -217,14 +231,14 @@ public class WalSampleRecordsFactory {
         if (cls == UUID.class)
             return new UUID(seed, seed + 1);
 
-        // A B+tree row.
+        // Full page for PageSnapshot (V1 serializer and PageSnapshot#toString), B+tree row otherwise.
         if (cls == byte[].class)
-            return bytes(seed, ROW_IO.getItemSize());
+            return bytes(seed, owner instanceof PageSnapshot ? DataStorageConfiguration.DFLT_PAGE_SIZE : ROW_IO.getItemSize());
 
         if (cls.isEnum()) {
             Object[] consts = cls.getEnumConstants();
 
-            return consts[(int)(1 + seed % (consts.length - 1))];
+            return consts[consts.length == 1 ? 0 : (int)(1 + seed % (consts.length - 1))];
         }
 
         // Must be a registered IO.
@@ -245,7 +259,7 @@ public class WalSampleRecordsFactory {
         }
 
         // Entries of a data record.
-        if (cls == Object.class)
+        if (cls == Object.class && owner instanceof DataRecord)
             return entries;
 
         if (cls.getName().startsWith(IGNITE_PKG) && !Modifier.isAbstract(cls.getModifiers()))
@@ -271,6 +285,7 @@ public class WalSampleRecordsFactory {
             res.put(path, ((Enum<?>)obj).name());
         else if (obj instanceof byte[])
             res.put(path, Arrays.toString((byte[])obj));
+        // A tuple is a map too.
         else if (obj instanceof Collection || obj instanceof Map) {
             List<Map<String, String>> elems = new ArrayList<>();
 
@@ -308,8 +323,18 @@ public class WalSampleRecordsFactory {
             if (!obj.getClass().getName().startsWith(IGNITE_PKG))
                 throw new IgniteException("No rule to tell the value of a field [field=" + path + ", type=" + obj.getClass() + ']');
 
-            for (Field fld : instanceFields(obj))
-                addFields(fld.get(obj), path.isEmpty() ? fld.getName() : path + '.' + fld.getName(), res);
+            Set<String> seen = new HashSet<>();
+
+            for (Field fld : instanceFields(obj.getClass())) {
+                // Subclass fields come first; skip shadowed superclass fields with the same name (e.g. MetaPageInitRecord.ioType).
+                if (!seen.add(fld.getName()))
+                    continue;
+
+                // DataRecord keeps a single entry directly or a list of entries for the same WAL bytes.
+                Object val = obj instanceof DataRecord rec && fld.getType() == Object.class ? rec.writeEntries() : fld.get(obj);
+
+                addFields(val, path.isEmpty() ? fld.getName() : path + '.' + fld.getName(), res);
+            }
         }
     }
 
