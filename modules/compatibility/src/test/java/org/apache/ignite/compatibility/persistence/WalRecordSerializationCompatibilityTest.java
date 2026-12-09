@@ -43,8 +43,8 @@ import org.apache.ignite.internal.pagemem.wal.WALIterator;
 import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
 import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
 import org.apache.ignite.internal.pagemem.wal.record.EncryptedRecord;
-import org.apache.ignite.internal.pagemem.wal.record.ExchangeRecord;
 import org.apache.ignite.internal.pagemem.wal.record.TxRecord;
+import org.apache.ignite.internal.pagemem.wal.record.UnwrapDataEntry;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
 import org.apache.ignite.internal.pagemem.wal.record.delta.PartitionMetaStateRecord;
@@ -53,7 +53,6 @@ import org.apache.ignite.internal.processors.cache.CacheObjectContext;
 import org.apache.ignite.internal.processors.cache.GridCacheOperation;
 import org.apache.ignite.internal.processors.cache.GridCacheSharedContext;
 import org.apache.ignite.internal.processors.cache.KeyCacheObject;
-import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState;
 import org.apache.ignite.internal.processors.cache.persistence.file.FileIO;
 import org.apache.ignite.internal.processors.cache.persistence.filename.NodeFileTree;
 import org.apache.ignite.internal.processors.cache.persistence.wal.ByteBufferExpander;
@@ -97,6 +96,17 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     static final Set<String> NOT_WRITTEN = Set.of(
         "BTREE_FORWARD_PAGE_SPLIT", "BTREE_PAGE_INNER_REPLACE", "BTREE_PAGE_MERGE",
         "ENCRYPTED_RECORD", "MASTER_KEY_CHANGE_RECORD"
+    );
+
+    /**
+     * Binary class names (not class literals, as this code runs on {@link #oldVer} too) of enums whose ordinal
+     * is stored in WAL records.
+     */
+    static final Set<String> ORDINAL_ENUMS = Set.of(
+        "org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState",
+        "org.apache.ignite.transactions.TransactionState",
+        "org.apache.ignite.internal.processors.cache.GridCacheOperation",
+        "org.apache.ignite.internal.pagemem.wal.record.ExchangeRecord$Type"
     );
 
     /** Cache name. */
@@ -221,9 +231,10 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
                 assertNull(dataRec.get(0).key());
                 assertNull(dataRec.get(0).value());
                 assertNull(dataRec.get(1).key());
-                assertNotNull(dataRec.get(2).key());
-                assertNotNull(dataRec.get(2).value());
-                assertNotNull(dataRec.get(3).key());
+                assertNull(dataRec.get(1).value());
+                assertEquals(KEY, ((UnwrapDataEntry)dataRec.get(2)).unwrappedKey());
+                assertEquals(VAL, ((UnwrapDataEntry)dataRec.get(2)).unwrappedValue());
+                assertEquals(KEY, ((UnwrapDataEntry)dataRec.get(3)).unwrappedKey());
                 assertNull(dataRec.get(3).value());
             }
             else {
@@ -237,6 +248,14 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
     /** @return A record of each writable class, serialized and read back by the node. */
     static SerializedRecords serializeRecords(IgniteEx node) throws Exception {
+        return serializeRecords(node, WalSampleRecordsFactory.recordClasses());
+    }
+
+    /** @return A record of each writable class from {@code classes}, serialized and read back by the node. */
+    static SerializedRecords serializeRecords(
+        IgniteEx node,
+        Map<RecordType, Class<? extends WALRecord>> classes
+    ) throws Exception {
         node.cluster().state(ClusterState.ACTIVE);
 
         node.getOrCreateCache(CACHE_NAME);
@@ -248,7 +267,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         Map<Integer, byte[]> bytes = new TreeMap<>();
         Map<Integer, Map<String, String>> fields = new TreeMap<>();
 
-        for (Map.Entry<RecordType, Class<? extends WALRecord>> e : WalSampleRecordsFactory.recordClasses().entrySet()) {
+        for (Map.Entry<RecordType, Class<? extends WALRecord>> e : classes.entrySet()) {
             RecordType type = e.getKey();
 
             if (NOT_WRITTEN.contains(type.name()))
@@ -479,19 +498,27 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         cfg.setEncryptionSpi(encSpi);
     }
 
-    /** @return Constant names of the enums that records keep by number. */
+    /** @return Constant names of the enums present in this version that records keep by number. */
     private static Map<String, List<String>> enumConstants() {
         Map<String, List<String>> res = new TreeMap<>();
 
-        List<Class<? extends Enum<?>>> enumClasses = List.of(
-            GridDhtPartitionState.class,
-            TransactionState.class,
-            GridCacheOperation.class,
-            ExchangeRecord.Type.class
-        );
+        for (String clsName : ORDINAL_ENUMS) {
+            Class<?> cls;
 
-        for (Class<? extends Enum<?>> cls : enumClasses)
-            res.put(cls.getName(), Stream.of(cls.getEnumConstants()).map(Enum::name).toList());
+            try {
+                cls = Class.forName(clsName, false, WALRecord.class.getClassLoader());
+            }
+            catch (ClassNotFoundException ignore) {
+                // An enum added in a newer version is absent on oldVer.
+                continue;
+            }
+
+            Object[] consts = cls.getEnumConstants();
+
+            assertNotNull("Not an enum class: " + clsName, consts);
+
+            res.put(clsName, Stream.of(consts).map(c -> ((Enum<?>)c).name()).toList());
+        }
 
         return res;
     }

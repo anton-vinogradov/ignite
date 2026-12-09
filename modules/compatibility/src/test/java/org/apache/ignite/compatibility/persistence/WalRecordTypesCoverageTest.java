@@ -34,6 +34,7 @@ import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Test;
 
 import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.NOT_WRITTEN;
+import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.ORDINAL_ENUMS;
 import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.persistent;
 import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.serializeRecords;
 import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.IGNITE_PKG;
@@ -51,6 +52,9 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
 
     /** Types written only for an encrypted cache: covered by the encryption test. */
     private static final Set<RecordType> ENCRYPTED = EnumSet.of(RecordType.ENCRYPTED_RECORD_V2, RecordType.ENCRYPTED_DATA_RECORD_V3);
+
+    /** Enums reachable from WAL records whose ordinal is not stored in WAL (e.g. {@link RecordType} uses {@link RecordType#index()}). */
+    private static final Set<Class<? extends Enum<?>>> NON_ORDINAL_ENUMS = Set.of(RecordType.class);
 
     /** {@inheritDoc} */
     @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
@@ -77,7 +81,7 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
         super.afterTest();
     }
 
-    /** Each record type belongs to exactly one category, and each enum field of a record is checked by ordinal. */
+    /** Each record type belongs to one category, and each enum in a record is either checked by ordinal or excluded. */
     @Test
     public void testAllRecordTypesAreCovered() throws Exception {
         Set<RecordType> notWritten = EnumSet.noneOf(RecordType.class);
@@ -86,7 +90,7 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
             notWritten.add(RecordType.valueOf(name));
 
         Map<RecordType, Class<? extends WALRecord>> classes = WalSampleRecordsFactory.recordClasses();
-        SerializedRecords serialized = serializeRecords(startGrid(0));
+        SerializedRecords serialized = serializeRecords(startGrid(0), classes);
         Map<Integer, byte[]> recs = serialized.bytes();
 
         for (RecordType type : RecordType.values()) {
@@ -107,19 +111,30 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
             }
         }
 
-        Set<Class<?>> visited = new HashSet<>();
+        for (String clsName : ORDINAL_ENUMS)
+            assertTrue("Enum class from ORDINAL_ENUMS is not found: " + clsName, serialized.enums().containsKey(clsName));
 
-        checkEnumsCovered(DataEntry.class, visited, serialized.enums().keySet());
+        Set<Class<?>> visited = new HashSet<>();
+        Set<Class<?>> seenNonOrdinal = new HashSet<>();
+
+        checkEnumsCovered(DataEntry.class, visited, serialized.enums().keySet(), seenNonOrdinal);
 
         for (Class<? extends WALRecord> cls : classes.values())
-            checkEnumsCovered(cls, visited, serialized.enums().keySet());
+            checkEnumsCovered(cls, visited, serialized.enums().keySet(), seenNonOrdinal);
+
+        assertEquals("Remove unused enums from NON_ORDINAL_ENUMS", NON_ORDINAL_ENUMS, seenNonOrdinal);
     }
 
-    /** Checks that every enum reachable from {@code type} is covered by the ordinal check. */
-    private static void checkEnumsCovered(Type type, Set<Class<?>> visited, Set<String> coveredEnums) {
+    /** Checks that every enum reachable from {@code type} belongs to either {@code ORDINAL_ENUMS} or {@link #NON_ORDINAL_ENUMS}. */
+    private static void checkEnumsCovered(
+        Type type,
+        Set<Class<?>> visited,
+        Set<String> coveredEnums,
+        Set<Class<?>> seenNonOrdinal
+    ) {
         if (type instanceof ParameterizedType paramType) {
             for (Type arg : paramType.getActualTypeArguments())
-                checkEnumsCovered(arg, visited, coveredEnums);
+                checkEnumsCovered(arg, visited, coveredEnums, seenNonOrdinal);
 
             type = paramType.getRawType();
         }
@@ -128,16 +143,23 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
             return;
 
         if (cls.isArray()) {
-            checkEnumsCovered(cls.getComponentType(), visited, coveredEnums);
+            checkEnumsCovered(cls.getComponentType(), visited, coveredEnums, seenNonOrdinal);
 
             return;
         }
 
         if (cls.isEnum()) {
-            if (cls != RecordType.class) {
-                assertTrue("Enum used in a WAL record is not covered by ordinal check: " + cls.getName(),
-                    coveredEnums.contains(cls.getName()));
-            }
+            boolean ordinal = coveredEnums.contains(cls.getName());
+            boolean nonOrdinal = NON_ORDINAL_ENUMS.contains(cls);
+
+            if (nonOrdinal)
+                seenNonOrdinal.add(cls);
+
+            assertTrue("Enum used in a WAL record is not covered: add its name to ORDINAL_ENUMS if WAL stores its ordinal, " +
+                "or to NON_ORDINAL_ENUMS otherwise [enum=" + cls.getName() + ']', ordinal || nonOrdinal);
+
+            assertFalse("Enum used in a WAL record is listed in both ORDINAL_ENUMS and NON_ORDINAL_ENUMS [enum=" +
+                cls.getName() + ']', ordinal && nonOrdinal);
 
             return;
         }
@@ -146,6 +168,6 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
             return;
 
         for (Field fld : WalSampleRecordsFactory.instanceFields(cls))
-            checkEnumsCovered(fld.getGenericType(), visited, coveredEnums);
+            checkEnumsCovered(fld.getGenericType(), visited, coveredEnums, seenNonOrdinal);
     }
 }
