@@ -45,7 +45,6 @@ import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
-import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.configuration.DataStorageConfiguration;
 import org.apache.ignite.internal.IgniteEx;
@@ -58,17 +57,16 @@ import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
 import org.apache.ignite.internal.pagemem.wal.record.delta.PartitionMetaStateRecord;
 import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.CacheObjectContext;
-import org.apache.ignite.internal.processors.cache.CacheObjectImpl;
 import org.apache.ignite.internal.processors.cache.CacheObjectValueContext;
 import org.apache.ignite.internal.processors.cache.GridCacheOperation;
 import org.apache.ignite.internal.processors.cache.KeyCacheObject;
-import org.apache.ignite.internal.processors.cache.KeyCacheObjectImpl;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState;
 import org.apache.ignite.internal.processors.cache.persistence.tree.io.BPlusIO;
 import org.apache.ignite.internal.processors.cache.persistence.tree.io.PageIO;
 import org.apache.ignite.internal.processors.cache.tree.DataInnerIO;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersionEx;
+import org.apache.ignite.internal.processors.cacheobject.IgniteCacheObjectProcessor;
 import org.apache.ignite.internal.util.GridUnsafe;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.lang.IgniteBiTuple;
@@ -100,6 +98,9 @@ public class WalSampleRecordsFactory {
     /** Random source. */
     private final Random rnd = ThreadLocalRandom.current();
 
+    /** Cache object processor for creating keys and values. */
+    private final IgniteCacheObjectProcessor co;
+
     /** Cache object context for marshaling generated keys and values. */
     private final CacheObjectContext coCtx;
 
@@ -110,6 +111,7 @@ public class WalSampleRecordsFactory {
     private WalSampleRecordsFactory(IgniteEx node, String cacheName) throws Exception {
         int cacheId = CU.cacheId(cacheName);
 
+        this.co = node.context().cacheObjects();
         this.coCtx = node.context().cache().context().cacheContext(cacheId).cacheObjectContext();
         this.entries = createDataEntries(cacheId);
     }
@@ -128,28 +130,27 @@ public class WalSampleRecordsFactory {
     static Map<String, String> expectedFields(WALRecord rec) throws Exception {
         Map<String, String> res = fields(rec);
 
-        // RecordDataV2Serializer reads CDC_DATA_RECORD back into base DataRecord (type DATA_RECORD_V2).
-        if (rec.type() == RecordType.CDC_DATA_RECORD)
-            res.put(TYPE, RecordType.DATA_RECORD_V2.name());
+        // Match by name so rules for newer RecordType constants never trigger NoSuchFieldError on old nodes.
+        switch (rec.type().name()) {
+            // RecordDataV2Serializer reads CDC_DATA_RECORD back into base DataRecord (type DATA_RECORD_V2).
+            case "CDC_DATA_RECORD" -> res.put(TYPE, "DATA_RECORD_V2");
 
-        // Unencrypted PAGE_RECORD does not store realPageSize on disk; reader sets default page size.
-        if (rec.type() == RecordType.PAGE_RECORD)
-            res.put("realPageSize", String.valueOf(DataStorageConfiguration.DFLT_PAGE_SIZE));
+            // Unencrypted PAGE_RECORD does not store realPageSize on disk; reader sets default page size.
+            case "PAGE_RECORD" -> res.put("realPageSize", String.valueOf(DataStorageConfiguration.DFLT_PAGE_SIZE));
 
-        // META_PAGE_INIT stores only pageId on disk; reader constructor sets newPageId = pageId.
-        if (rec.type() == RecordType.META_PAGE_INIT)
-            res.put("newPageId", res.get("pageId"));
+            // META_PAGE_INIT stores only pageId on disk; reader constructor sets newPageId = pageId.
+            case "META_PAGE_INIT" -> res.put("newPageId", res.get("pageId"));
 
-        // Deprecated field is not read by RecordDataV1Serializer; writer always stores 0 on disk.
-        if (rec.type() == RecordType.PART_META_UPDATE_STATE)
-            res.put("updateCounter", "0");
+            // Deprecated field is not read by RecordDataV1Serializer; writer always stores 0 on disk.
+            case "PART_META_UPDATE_STATE" -> res.put("updateCounter", "0");
 
-        // DATA_PAGE_REMOVE_RECORD and MASTER_KEY_CHANGE_RECORD_V2 store item/key IDs as one unsigned byte.
-        if (rec.type() == RecordType.DATA_PAGE_REMOVE_RECORD)
-            res.put("itemId", String.valueOf(Integer.parseInt(res.get("itemId")) & 0xFF));
+            // DATA_PAGE_REMOVE_RECORD and MASTER_KEY_CHANGE_RECORD_V2 store item/key IDs as one unsigned byte.
+            case "DATA_PAGE_REMOVE_RECORD" ->
+                res.put("itemId", String.valueOf(Integer.parseInt(res.get("itemId")) & 0xFF));
 
-        if (rec.type() == RecordType.MASTER_KEY_CHANGE_RECORD_V2)
-            res.replaceAll((path, val) -> path.endsWith(".val.id") ? String.valueOf(Integer.parseInt(val) & 0xFF) : val);
+            case "MASTER_KEY_CHANGE_RECORD_V2" ->
+                res.replaceAll((path, val) -> path.endsWith(".val.id") ? String.valueOf(Integer.parseInt(val) & 0xFF) : val);
+        }
 
         return res;
     }
@@ -453,31 +454,31 @@ public class WalSampleRecordsFactory {
     }
 
     /** @return Value for Ignite types with internal invariants, or {@code null} to use generic field filling. */
-    @Nullable private Object igniteValue(Class<?> cls) throws IgniteCheckedException {
+    @Nullable private Object igniteValue(Class<?> cls) throws Exception {
         if (BPlusIO.class.isAssignableFrom(cls))
             return ROW_IO;
 
         if (cls == FullPageId.class)
-            return new FullPageId(1L + rnd.nextInt(1_000_000), 1 + rnd.nextInt(250));
+            return new FullPageId((Long)value(long.class), (Integer)value(int.class));
 
         if (cls == IgniteProductVersion.class) {
             return new IgniteProductVersion(
-                (byte)(1 + rnd.nextInt(10)),
-                (byte)(1 + rnd.nextInt(10)),
-                (byte)(1 + rnd.nextInt(10)),
-                1L + rnd.nextInt(1_000_000),
+                (Byte)value(byte.class),
+                (Byte)value(byte.class),
+                (Byte)value(byte.class),
+                (Long)value(long.class),
                 randomBytes(IgniteProductVersion.REV_HASH_SIZE));
         }
 
         if (cls == KeyCacheObject.class) {
-            KeyCacheObject key = new KeyCacheObjectImpl(1 + rnd.nextInt(1_000), null, -1);
+            KeyCacheObject key = co.toCacheKeyObject(coCtx, null, value(int.class), false);
             key.valueBytes(coCtx);
 
             return key;
         }
 
         if (cls == CacheObject.class) {
-            CacheObject val = new CacheObjectImpl("val-" + (1 + rnd.nextInt(1_000)), null);
+            CacheObject val = co.toCacheObject(coCtx, value(String.class), false);
             val.valueBytes(coCtx);
 
             return val;
@@ -486,15 +487,10 @@ public class WalSampleRecordsFactory {
         // Partitions must ascend.
         if (cls == CacheState.class) {
             CacheState state = new CacheState(ELEM_CNT);
-            int basePart = 1 + rnd.nextInt(1_000);
+            int basePart = (Integer)value(int.class);
 
-            for (int i = 0; i < ELEM_CNT; i++) {
-                state.addPartitionState(
-                    basePart + i,
-                    1L + rnd.nextInt(10_000),
-                    1L + rnd.nextInt(100_000),
-                    (byte)(1 + rnd.nextInt(3)));
-            }
+            for (int i = 0; i < ELEM_CNT; i++)
+                state.addPartitionState(basePart + i, (Long)value(long.class), (Long)value(long.class), (Byte)value(byte.class));
 
             return state;
         }

@@ -76,7 +76,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     private static final String PLAIN_CACHE_NAME = "wal-record-compatibility-plain-cache";
 
     /** Consistent id, the storage folder name. */
-    static final String CONSISTENT_ID = "walRecordCompatibilityNode";
+    private static final String CONSISTENT_ID = "walRecordCompatibilityNode";
 
     /** First dedicated WAL segment containing sample records. */
     private static final long SAMPLES_FIRST_SEGMENT = 1L;
@@ -222,7 +222,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
      * {@link IgniteWalIteratorFactory} without starting an Ignite node, and verifies that every record matches
      * {@code expected}.
      */
-    static void verifySampleSegments(
+    private static void verifySampleSegments(
         String reader,
         NodeFileTree ft,
         Map<String, Map<String, String>> expected,
