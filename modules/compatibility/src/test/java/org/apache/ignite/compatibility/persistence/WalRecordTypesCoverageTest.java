@@ -79,7 +79,7 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
                 || logged.containsKey(type.name());
 
             assertFalse("Covered WAL record type is also listed as excluded [type=" + type + ']',
-                covered && (NO_CLASS.contains(type) || ENCRYPTED.contains(type)));
+                covered && (NOT_WRITTEN.contains(type.name()) || NO_CLASS.contains(type) || ENCRYPTED.contains(type)));
 
             assertTrue("WAL record type is not covered: give it a record class, or list it in this test [type=" + type + ']',
                 covered || NOT_WRITTEN.contains(type.name()) || NO_CLASS.contains(type) || ENCRYPTED.contains(type));

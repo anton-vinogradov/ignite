@@ -55,6 +55,7 @@ import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
 import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
+import org.apache.ignite.internal.pagemem.wal.record.delta.PartitionMetaStateRecord;
 import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.CacheObjectContext;
 import org.apache.ignite.internal.processors.cache.CacheObjectImpl;
@@ -62,6 +63,7 @@ import org.apache.ignite.internal.processors.cache.CacheObjectValueContext;
 import org.apache.ignite.internal.processors.cache.GridCacheOperation;
 import org.apache.ignite.internal.processors.cache.KeyCacheObject;
 import org.apache.ignite.internal.processors.cache.KeyCacheObjectImpl;
+import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState;
 import org.apache.ignite.internal.processors.cache.persistence.tree.io.BPlusIO;
 import org.apache.ignite.internal.processors.cache.persistence.tree.io.PageIO;
 import org.apache.ignite.internal.processors.cache.tree.DataInnerIO;
@@ -142,6 +144,13 @@ public class WalSampleRecordsFactory {
         if (rec.type() == RecordType.PART_META_UPDATE_STATE)
             res.put("updateCounter", "0");
 
+        // DATA_PAGE_REMOVE_RECORD and MASTER_KEY_CHANGE_RECORD_V2 store item/key IDs as one unsigned byte.
+        if (rec.type() == RecordType.DATA_PAGE_REMOVE_RECORD)
+            res.put("itemId", String.valueOf(Integer.parseInt(res.get("itemId")) & 0xFF));
+
+        if (rec.type() == RecordType.MASTER_KEY_CHANGE_RECORD_V2)
+            res.replaceAll((path, val) -> path.endsWith(".val.id") ? String.valueOf(Integer.parseInt(val) & 0xFF) : val);
+
         return res;
     }
 
@@ -177,6 +186,9 @@ public class WalSampleRecordsFactory {
         Map<String, String> res = new TreeMap<>();
 
         res.put(TYPE, String.valueOf(rec.type()));
+
+        if (rec instanceof PartitionMetaStateRecord partRec)
+            res.put("partitionState()", String.valueOf(GridDhtPartitionState.fromOrdinal(partRec.state())));
 
         addFields(rec, "", res);
 
@@ -269,16 +281,16 @@ public class WalSampleRecordsFactory {
         if (cls == boolean.class || cls == Boolean.class)
             return true;
 
-        // Small: may be an ordinal.
+        // Small: may be a partition state ordinal (0..4).
         if (cls == byte.class || cls == Byte.class)
-            return (byte)(1 + rnd.nextInt(3));
+            return (byte)(1 + rnd.nextInt(4));
 
+        // Non-zero high byte to detect 1-byte truncation, within unsigned short range for 2-byte int fields in WAL.
         if (cls == short.class || cls == Short.class)
-            return (short)(1 + rnd.nextInt(1_000));
+            return (short)(256 + rnd.nextInt(30_000));
 
-        // Fits in an unsigned byte for 1-byte int fields in WAL.
         if (cls == int.class || cls == Integer.class)
-            return 1 + rnd.nextInt(250);
+            return 256 + rnd.nextInt(30_000);
 
         if (cls == long.class || cls == Long.class)
             return 1L + rnd.nextInt(1_000_000);
