@@ -34,6 +34,7 @@ import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -61,8 +62,6 @@ import org.apache.ignite.internal.util.GridUnsafe;
 import org.apache.ignite.lang.IgniteBiTuple;
 import org.apache.ignite.lang.IgniteProductVersion;
 import org.jetbrains.annotations.Nullable;
-
-import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.OWNING;
 
 /** Creates a WAL record of each class with every field set, and lists the field values of a record. */
 public class WalSampleRecordsFactory {
@@ -110,17 +109,6 @@ public class WalSampleRecordsFactory {
 
     /** @return Record with every field set; {@code entries} go into data records. */
     static WALRecord create(Class<?> cls, List<DataEntry> entries) throws Exception {
-        if (cls == PageSnapshot.class) {
-            return new PageSnapshot(new FullPageId(1L, 2),
-                bytes(1L, DataStorageConfiguration.DFLT_PAGE_SIZE), DataStorageConfiguration.DFLT_PAGE_SIZE);
-        }
-
-        if (cls == MetaPageInitRecord.class)
-            return new MetaPageInitRecord(1, 2L, 3, 4, 5L, 6L);
-
-        if (cls == PartitionMetaStateRecord.class)
-            return new PartitionMetaStateRecord(1, 2, OWNING, 0);
-
         return (WALRecord)fill(GridUnsafe.allocateInstance(cls), null, entries);
     }
 
@@ -154,9 +142,9 @@ public class WalSampleRecordsFactory {
         }
     }
 
-    /** @return Instance fields, except the ones of {@link WALRecord} itself or network {@code AbstractMessage}. */
-    private static List<Field> instanceFields(Object obj) {
-        List<Field> res = new ArrayList<>();
+    /** @return Non-shadowed instance fields, except the ones of {@link WALRecord} itself or network {@code AbstractMessage}. */
+    private static Map<String, Field> instanceFields(Object obj) {
+        Map<String, Field> res = new LinkedHashMap<>();
 
         for (Class<?> cls = obj.getClass();
              cls != WALRecord.class && cls != Object.class && !"AbstractMessage".equals(cls.getSimpleName());
@@ -165,7 +153,7 @@ public class WalSampleRecordsFactory {
                 if (!Modifier.isStatic(fld.getModifiers())) {
                     fld.setAccessible(true);
 
-                    res.add(fld);
+                    res.putIfAbsent(fld.getName(), fld);
                 }
             }
         }
@@ -175,13 +163,40 @@ public class WalSampleRecordsFactory {
 
     /** @return The object with every field set. */
     private static Object fill(Object obj, @Nullable String path, List<DataEntry> entries) throws Exception {
-        for (Field fld : instanceFields(obj)) {
+        Map<String, Field> fields = instanceFields(obj);
+
+        for (Field fld : fields.values()) {
             String fldPath = (path == null ? fld.getDeclaringClass().getSimpleName() : path) + '.' + fld.getName();
 
-            fld.set(obj, value(fld.getGenericType(), fldPath, entries));
+            fld.set(obj, fieldValue(obj, fld, fldPath, entries));
         }
 
+        // META_PAGE_INIT stores only pageId in WAL and initializes newPageId from it on read.
+        if (obj instanceof MetaPageInitRecord rec)
+            fields.get("newPageId").set(rec, rec.pageId());
+
         return obj;
+    }
+
+    /** @return Non-default value for the field, respecting WAL format constraints. */
+    private static Object fieldValue(Object obj, Field fld, String path, List<DataEntry> entries) throws Exception {
+        // Unencrypted PAGE_RECORD stores DFLT_PAGE_SIZE bytes and initializes realPageSize to DFLT_PAGE_SIZE on read.
+        if (obj instanceof PageSnapshot) {
+            if (fld.getType() == byte[].class)
+                return bytes(Integer.toUnsignedLong(path.hashCode()), DataStorageConfiguration.DFLT_PAGE_SIZE);
+
+            if ("realPageSize".equals(fld.getName()))
+                return DataStorageConfiguration.DFLT_PAGE_SIZE;
+        }
+
+        // PART_META_UPDATE_STATE always writes 0 for the deprecated updateCounter field.
+        if (obj instanceof PartitionMetaStateRecord && "updateCounter".equals(fld.getName()))
+            return 0L;
+
+        if (obj instanceof DataRecord && fld.getType() == Object.class)
+            return entries;
+
+        return value(fld.getGenericType(), path, entries);
     }
 
     /** @return Non-default value of the type. */
@@ -270,10 +285,6 @@ public class WalSampleRecordsFactory {
             return state;
         }
 
-        // Entries of a data record.
-        if (cls == Object.class)
-            return entries;
-
         if (cls.getName().startsWith(IGNITE_PKG) && !Modifier.isAbstract(cls.getModifiers()))
             return fill(GridUnsafe.allocateInstance(cls), path, entries);
 
@@ -327,6 +338,8 @@ public class WalSampleRecordsFactory {
         }
         else if (obj instanceof CacheObject)
             res.put(path, ((CacheObject)obj).cacheObjectType() + ":" + Arrays.toString(((CacheObject)obj).valueBytes(null)));
+        else if (obj instanceof FullPageId id)
+            res.put(path, id.groupId() + ":" + id.pageId());
         else if (obj instanceof PageIO)
             res.put(path, ((PageIO)obj).getType() + ":" + ((PageIO)obj).getVersion());
         // A context of cache objects is not data.
@@ -334,7 +347,7 @@ public class WalSampleRecordsFactory {
             if (!obj.getClass().getName().startsWith(IGNITE_PKG))
                 throw new IgniteException("No rule to tell the value of a field [field=" + path + ", type=" + obj.getClass() + ']');
 
-            for (Field fld : instanceFields(obj)) {
+            for (Field fld : instanceFields(obj).values()) {
                 Object val = obj instanceof DataRecord rec && fld.getType() == Object.class ? rec.writeEntries() : fld.get(obj);
 
                 addFields(val, path.isEmpty() ? fld.getName() : path + '.' + fld.getName(), res);

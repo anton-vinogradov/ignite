@@ -130,13 +130,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         stopAllGrids();
 
-        IgniteEx cur = startGrid(0);
-
-        cur.cluster().state(ClusterState.ACTIVE);
-
-        cur.getOrCreateCache(CACHE_NAME);
-
-        verifySampleRecords(cur);
+        verifySampleRecords(startGrid(0));
     }
 
     /** A record in a WAL segment of the old node. Recovery from the WAL of the old node: {@link PersistenceBasicCompatibilityTest}. */
@@ -241,10 +235,14 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
     /** @return Record types verified by replaying the WAL written in {@link #logSampleRecords}. */
     static Set<RecordType> verifySampleRecords(IgniteEx node) throws Exception {
-        Map<String, WALRecord> curSamples = sampleRecords(node);
+        node.cluster().state(ClusterState.ACTIVE);
 
-        List<String> writtenNames = null;
-        List<WALRecord> readRecords = new ArrayList<>();
+        node.getOrCreateCache(CACHE_NAME);
+
+        Map<String, WALRecord> expectedSamples = sampleRecords(node);
+
+        List<String> loggedNames = null;
+        List<WALRecord> replayed = new ArrayList<>();
         long startSeg = -1;
         long endSeg = -1;
         boolean endFound = false;
@@ -254,15 +252,17 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
                 WALRecord rec = tup.get2();
 
                 if (rec instanceof ClusterSnapshotRecord csr && csr.clusterSnapshotName().startsWith(SAMPLES_BEGIN)) {
+                    assertNull("Duplicate sample start marker in WAL", loggedNames);
+
                     String list = csr.clusterSnapshotName().substring(SAMPLES_BEGIN.length());
 
-                    writtenNames = list.isEmpty() ? List.of() : List.of(list.split(","));
+                    loggedNames = list.isEmpty() ? List.of() : List.of(list.split(","));
                     startSeg = tup.get1().index();
 
                     continue;
                 }
 
-                if (writtenNames != null) {
+                if (loggedNames != null) {
                     if (rec instanceof ClusterSnapshotRecord csr && csr.clusterSnapshotName().equals(SAMPLES_END)) {
                         endSeg = tup.get1().index();
                         endFound = true;
@@ -270,23 +270,24 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
                         break;
                     }
 
-                    readRecords.add(rec);
+                    replayed.add(rec);
                 }
             }
         }
 
-        assertNotNull("Sample start marker was not found in WAL", writtenNames);
+        assertNotNull("Sample start marker was not found in WAL", loggedNames);
         assertTrue("Sample end marker was not found in WAL", endFound);
-        assertFalse("No sample WAL records were logged", writtenNames.isEmpty());
+        assertFalse("No sample WAL records were logged", loggedNames.isEmpty());
         assertTrue("WAL segment rollover was not traversed", endSeg > startSeg);
         assertEquals("Replayed sample count differs from logged sample count",
-            writtenNames.size(), readRecords.size());
+            loggedNames.size(), replayed.size());
 
         Set<RecordType> covered = EnumSet.of(RecordType.HEADER_RECORD, RecordType.SWITCH_SEGMENT_RECORD);
+        List<String> diffs = new ArrayList<>();
 
-        for (int i = 0; i < writtenNames.size(); i++) {
-            String name = writtenNames.get(i);
-            WALRecord expected = curSamples.get(name);
+        for (int i = 0; i < loggedNames.size(); i++) {
+            String name = loggedNames.get(i);
+            WALRecord expected = expectedSamples.get(name);
 
             assertNotNull("Unknown sample record in WAL: " + name, expected);
 
@@ -298,8 +299,13 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
             if (expected instanceof CdcDataRecord)
                 expFields.put(WalSampleRecordsFactory.TYPE, RecordType.DATA_RECORD_V2.name());
 
-            assertSameFields(name, expFields, WalSampleRecordsFactory.fields(readRecords.get(i)));
+            List<String> diff = fieldsDiff(expFields, WalSampleRecordsFactory.fields(replayed.get(i)));
+
+            if (!diff.isEmpty())
+                diffs.add(name + ": " + diff);
         }
+
+        assertTrue("Fields of replayed WAL records differ:\n" + String.join("\n", diffs), diffs.isEmpty());
 
         return covered;
     }
@@ -325,17 +331,15 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         for (GridDhtPartitionState state : GridDhtPartitionState.values())
             res.put("GridDhtPartitionState." + state.name(), new PartitionMetaStateRecord(cacheId, 1, state, 0));
 
-        for (TransactionState state : TransactionState.values()) {
-            res.put("TransactionState." + state.name(), new TxRecord(state,
-                new GridCacheVersion(2, 3L, 4, 5), new GridCacheVersion(6, 7L, 8, 9),
-                Map.of((short)1, List.of((short)2, (short)3)), 1_000L));
-        }
+        for (TransactionState state : TransactionState.values())
+            res.put("TransactionState." + state.name(), txRecord(state));
 
         for (ExchangeRecord.Type type : ExchangeRecord.Type.values())
             res.put("ExchangeRecord.Type." + type.name(), new ExchangeRecord((short)1, type, 1_000L));
 
         DataEntry base = entries.get(0);
 
+        // DataEntry allows only READ, CREATE, UPDATE and DELETE in WAL.
         for (GridCacheOperation op : List.of(
             GridCacheOperation.READ, GridCacheOperation.CREATE, GridCacheOperation.UPDATE, GridCacheOperation.DELETE)) {
             CacheObject val = op == GridCacheOperation.DELETE ? null : base.value();
@@ -356,7 +360,12 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
     /** @return Transaction record with known fields. */
     private static TxRecord txRecord() {
-        return new TxRecord(TransactionState.PREPARED, new GridCacheVersion(2, 3L, 4, 5), new GridCacheVersion(6, 7L, 8, 9),
+        return txRecord(TransactionState.PREPARED);
+    }
+
+    /** @return Transaction record in {@code state} with known fields. */
+    private static TxRecord txRecord(TransactionState state) {
+        return new TxRecord(state, new GridCacheVersion(2, 3L, 4, 5), new GridCacheVersion(6, 7L, 8, 9),
             Map.of((short)1, List.of((short)2, (short)3)), 1_000L);
     }
 
@@ -415,15 +424,10 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
     /** Each expected field must have the same value; other fields are allowed. */
     private static void assertSameFields(Map<String, String> expected, Map<String, String> actual) {
-        assertSameFields(expected.get(WalSampleRecordsFactory.TYPE), expected, actual);
-    }
-
-    /** Each expected field must have the same value; other fields are allowed. */
-    private static void assertSameFields(String sample, Map<String, String> expected, Map<String, String> actual) {
         List<String> diff = fieldsDiff(expected, actual);
 
         if (!diff.isEmpty())
-            fail("Fields of the WAL record differ [sample=" + sample + "]: " + diff);
+            fail("Fields of the WAL record differ [type=" + expected.get(WalSampleRecordsFactory.TYPE) + "]: " + diff);
     }
 
     /** @return Expected fields that are absent from the actual ones or have another value there. */
@@ -446,6 +450,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         IgniteCacheObjectProcessor co = node.context().cacheObjects();
 
+        // Caches serialized bytes for valueBytes(null) in WalSampleRecordsFactory.
         KeyCacheObject key = co.toCacheKeyObject(coCtx, null, KEY, false);
         key.valueBytes(coCtx);
 
