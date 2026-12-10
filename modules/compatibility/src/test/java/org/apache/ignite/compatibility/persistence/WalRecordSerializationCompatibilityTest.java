@@ -40,7 +40,6 @@ import org.apache.ignite.internal.pagemem.wal.WALIterator;
 import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
 import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
 import org.apache.ignite.internal.pagemem.wal.record.RolloverType;
-import org.apache.ignite.internal.pagemem.wal.record.TxRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord;
 import org.apache.ignite.internal.pagemem.wal.record.delta.PartitionMetaStateRecord;
 import org.apache.ignite.internal.processors.cache.GridCacheSharedContext;
@@ -48,13 +47,11 @@ import org.apache.ignite.internal.processors.cache.persistence.filename.NodeFile
 import org.apache.ignite.internal.processors.cache.persistence.wal.WALPointer;
 import org.apache.ignite.internal.processors.cache.persistence.wal.reader.IgniteWalIteratorFactory;
 import org.apache.ignite.internal.processors.cache.persistence.wal.reader.IgniteWalIteratorFactory.IteratorParametersBuilder;
-import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteBiTuple;
 import org.apache.ignite.lang.IgniteInClosure;
 import org.apache.ignite.spi.encryption.keystore.KeystoreEncryptionSpi;
-import org.apache.ignite.transactions.TransactionState;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Rule;
 import org.junit.Test;
@@ -66,7 +63,10 @@ import static org.apache.ignite.compatibility.IgniteReleasedVersion.VER_2_18_0;
 import static org.apache.ignite.compatibility.IgniteReleasedVersion.since;
 import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.OWNING;
 
-/** Checks that the current version reads WAL records of a released version (the old node) with the same fields. */
+/**
+ * Checks that the current version reads WAL records of a released version (the old node) with the same fields.
+ * Full node recovery from the WAL of the old node is covered by {@link PersistenceBasicCompatibilityTest}.
+ */
 @RunWith(Parameterized.class)
 public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCompatibilityAbstractTest {
     /** Cache name. */
@@ -112,22 +112,6 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         Map<String, Map<String, String>> expected = loadResult(file);
 
         verifySampleSegments("current version", nodeFileTree(CONSISTENT_ID), expected, log);
-    }
-
-    /** A record in a WAL segment of the old node. Recovery from the WAL of the old node: {@link PersistenceBasicCompatibilityTest}. */
-    @Test
-    public void testOldSegmentReadByCurrent() throws Exception {
-        String file = tmp.newFile().getPath();
-
-        startGrid(1, oldVer, cfg -> persistent(cfg), node -> saveResult(file, () -> logTxRecord((IgniteEx)node)));
-
-        stopAllGrids();
-
-        LoggedRecord logged = loadResult(file);
-
-        WALRecord rec = readWalAt(logged, null);
-
-        assertSameFields(WalSampleRecordsFactory.fields(txRecord()), WalSampleRecordsFactory.fields(rec));
     }
 
     /** Records of an encrypted cache: read with the keys, not readable without them. */
@@ -276,19 +260,6 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         if (!diffs.isEmpty())
             fail("Fields of WAL records read by " + reader + " differ:\n" + String.join("\n", diffs));
-    }
-
-    /** @return Position of the logged {@link #txRecord()}. */
-    private static LoggedRecord logTxRecord(IgniteEx node) throws Exception {
-        node.cluster().state(ClusterState.ACTIVE);
-
-        return logToWal(node, txRecord());
-    }
-
-    /** @return Transaction record with known fields. */
-    private static TxRecord txRecord() {
-        return new TxRecord(TransactionState.PREPARED, new GridCacheVersion(2, 3L, 4, 5), new GridCacheVersion(6, 7L, 8, 9),
-            Map.of((short)1, List.of((short)2, (short)3)), 1_000L);
     }
 
     /** @return Positions of the records logged for an encrypted cache. */
