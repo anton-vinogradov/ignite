@@ -18,17 +18,16 @@
 package org.apache.ignite.compatibility.persistence;
 
 import java.util.EnumSet;
-import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Test;
 
-import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.CONSISTENT_ID;
 import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.logSampleRecords;
 import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.persistent;
-import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.verifySampleRecords;
 import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.NOT_WRITTEN;
 
 /** Checks that {@link WalRecordSerializationCompatibilityTest} covers each WAL record type. */
@@ -73,11 +72,14 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
     /** Each record type is logged and read back, or is listed here. */
     @Test
     public void testAllRecordTypesAreCovered() throws Exception {
-        List<String> logged = logSampleRecords(startGrid(0));
+        Map<String, Map<String, String>> logged = logSampleRecords(startGrid(0), ThreadLocalRandom.current().nextLong());
 
-        stopAllGrids();
+        Set<RecordType> covered = EnumSet.of(RecordType.HEADER_RECORD, RecordType.SWITCH_SEGMENT_RECORD);
 
-        Set<RecordType> covered = verifySampleRecords(nodeFileTree(CONSISTENT_ID), logged, log);
+        for (RecordType type : RecordType.values()) {
+            if (logged.containsKey(type.name()))
+                covered.add(type);
+        }
 
         for (RecordType type : RecordType.values()) {
             assertFalse("Covered WAL record type is also listed as excluded [type=" + type + ']',
