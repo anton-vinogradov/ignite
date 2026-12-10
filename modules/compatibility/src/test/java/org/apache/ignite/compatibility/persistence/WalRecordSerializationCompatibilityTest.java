@@ -25,9 +25,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Random;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ThreadLocalRandom;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.IgniteLogger;
@@ -106,17 +104,14 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     @Test
     public void testOldRecordsReadByCurrent() throws Exception {
         String file = tmp.newFile().getPath();
-        long seed = ThreadLocalRandom.current().nextLong();
 
-        log.info("Testing WAL records compatibility [oldVer=" + oldVer + ", seed=" + seed + ']');
-
-        startGrid(1, oldVer, cfg -> persistent(cfg), node -> saveResult(file, () -> logSampleRecords((IgniteEx)node, seed)));
+        startGrid(1, oldVer, cfg -> persistent(cfg), node -> saveResult(file, () -> logSampleRecords((IgniteEx)node)));
 
         stopAllGrids();
 
         Map<String, Map<String, String>> expected = loadResult(file);
 
-        verifySampleSegments("current version", seed, nodeFileTree(CONSISTENT_ID), expected, log);
+        verifySampleSegments("current version", nodeFileTree(CONSISTENT_ID), expected, log);
     }
 
     /** A record in a WAL segment of the old node. Recovery from the WAL of the old node: {@link PersistenceBasicCompatibilityTest}. */
@@ -180,12 +175,12 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
      *
      * @return Expected field values by sample name in WAL order.
      */
-    static LinkedHashMap<String, Map<String, String>> logSampleRecords(IgniteEx node, long seed) throws Exception {
+    static LinkedHashMap<String, Map<String, String>> logSampleRecords(IgniteEx node) throws Exception {
         node.cluster().state(ClusterState.ACTIVE);
 
         node.getOrCreateCache(CACHE_NAME);
 
-        Map<String, WALRecord> samples = WalSampleRecordsFactory.samples(node, CACHE_NAME, new Random(seed));
+        Map<String, WALRecord> samples = WalSampleRecordsFactory.samples(node, CACHE_NAME);
 
         assertFalse("No sample WAL records to log", samples.isEmpty());
 
@@ -208,9 +203,12 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
             for (WALRecord rec : samples.values()) {
                 // Isolate samples in two dedicated segments with a rollover halfway through.
-                RolloverType rollover = idx == 0
-                    ? RolloverType.NEXT_SEGMENT
-                    : (idx == switchAt || idx == lastIdx ? RolloverType.CURRENT_SEGMENT : RolloverType.NONE);
+                RolloverType rollover = RolloverType.NONE;
+
+                if (idx == 0)
+                    rollover = RolloverType.NEXT_SEGMENT;
+                else if (idx == switchAt || idx == lastIdx)
+                    rollover = RolloverType.CURRENT_SEGMENT;
 
                 WALPointer ptr = cctx.wal().log(rec, rollover);
 
@@ -230,7 +228,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         cctx.wal().flush(lastPtr, true);
 
-        verifySampleSegments("writer node " + node.version(), seed, node.context().pdsFolderResolver().fileTree(), expected, node.log());
+        verifySampleSegments("writer node " + node.version(), node.context().pdsFolderResolver().fileTree(), expected, node.log());
 
         return expected;
     }
@@ -242,7 +240,6 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
      */
     static void verifySampleSegments(
         String reader,
-        long seed,
         NodeFileTree ft,
         Map<String, Map<String, String>> expected,
         IgniteLogger log
@@ -264,7 +261,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
                 records.add(tup.get2());
         }
 
-        assertEquals("Sample count read by " + reader + " differs from logged sample count [seed=" + seed + ']',
+        assertEquals("Sample count read by " + reader + " differs from logged sample count",
             expected.size(), records.size());
 
         List<String> diffs = new ArrayList<>();
@@ -277,8 +274,8 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
                 diffs.add(e.getKey() + ": " + diff);
         }
 
-        assertTrue("Fields of WAL records read by " + reader + " differ [seed=" + seed + "]:\n" + String.join("\n", diffs),
-            diffs.isEmpty());
+        if (!diffs.isEmpty())
+            fail("Fields of WAL records read by " + reader + " differ:\n" + String.join("\n", diffs));
     }
 
     /** @return Position of the logged {@link #txRecord()}. */
@@ -301,10 +298,9 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         node.getOrCreateCache(new CacheConfiguration<>(CACHE_NAME).setEncryptionEnabled(true));
         node.getOrCreateCache(PLAIN_CACHE_NAME);
 
-        Random rnd = new Random(ThreadLocalRandom.current().nextLong());
-        List<DataEntry> entries = new ArrayList<>(WalSampleRecordsFactory.dataEntries(node, CACHE_NAME, rnd));
+        List<DataEntry> entries = new ArrayList<>(WalSampleRecordsFactory.dataEntries(node, CACHE_NAME));
 
-        entries.addAll(WalSampleRecordsFactory.dataEntries(node, PLAIN_CACHE_NAME, rnd));
+        entries.addAll(WalSampleRecordsFactory.dataEntries(node, PLAIN_CACHE_NAME));
 
         LoggedRecord[] res = {
             logToWal(node, new PartitionMetaStateRecord(CU.cacheId(CACHE_NAME), 1, OWNING, 0)),

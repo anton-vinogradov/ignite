@@ -20,7 +20,6 @@ package org.apache.ignite.compatibility.persistence;
 import java.util.EnumSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ThreadLocalRandom;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
@@ -72,21 +71,18 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
     /** Each record type is logged and read back, or is listed here. */
     @Test
     public void testAllRecordTypesAreCovered() throws Exception {
-        Map<String, Map<String, String>> logged = logSampleRecords(startGrid(0), ThreadLocalRandom.current().nextLong());
-
-        Set<RecordType> covered = EnumSet.of(RecordType.HEADER_RECORD, RecordType.SWITCH_SEGMENT_RECORD);
+        Map<String, Map<String, String>> logged = logSampleRecords(startGrid(0));
 
         for (RecordType type : RecordType.values()) {
-            if (logged.containsKey(type.name()))
-                covered.add(type);
-        }
+            boolean covered = type == RecordType.HEADER_RECORD
+                || type == RecordType.SWITCH_SEGMENT_RECORD
+                || logged.containsKey(type.name());
 
-        for (RecordType type : RecordType.values()) {
             assertFalse("Covered WAL record type is also listed as excluded [type=" + type + ']',
-                covered.contains(type) && (NO_CLASS.contains(type) || ENCRYPTED.contains(type)));
+                covered && (NO_CLASS.contains(type) || ENCRYPTED.contains(type)));
 
             assertTrue("WAL record type is not covered: give it a record class, or list it in this test [type=" + type + ']',
-                covered.contains(type) || NOT_WRITTEN.contains(type.name()) || NO_CLASS.contains(type) || ENCRYPTED.contains(type));
+                covered || NOT_WRITTEN.contains(type.name()) || NO_CLASS.contains(type) || ENCRYPTED.contains(type));
         }
     }
 }
