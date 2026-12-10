@@ -23,13 +23,13 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.EnumSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
+import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.DataRegionConfiguration;
@@ -38,28 +38,27 @@ import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.encryption.AbstractEncryptionTest;
 import org.apache.ignite.internal.pagemem.wal.WALIterator;
-import org.apache.ignite.internal.pagemem.wal.record.CdcDataRecord;
 import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
 import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
-import org.apache.ignite.internal.pagemem.wal.record.ExchangeRecord;
 import org.apache.ignite.internal.pagemem.wal.record.RolloverType;
 import org.apache.ignite.internal.pagemem.wal.record.TxRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
-import org.apache.ignite.internal.pagemem.wal.record.delta.ClusterSnapshotRecord;
 import org.apache.ignite.internal.pagemem.wal.record.delta.PartitionMetaStateRecord;
 import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.CacheObjectContext;
+import org.apache.ignite.internal.processors.cache.CacheObjectImpl;
 import org.apache.ignite.internal.processors.cache.GridCacheOperation;
 import org.apache.ignite.internal.processors.cache.GridCacheSharedContext;
 import org.apache.ignite.internal.processors.cache.KeyCacheObject;
-import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState;
+import org.apache.ignite.internal.processors.cache.KeyCacheObjectImpl;
+import org.apache.ignite.internal.processors.cache.persistence.filename.NodeFileTree;
 import org.apache.ignite.internal.processors.cache.persistence.wal.WALPointer;
 import org.apache.ignite.internal.processors.cache.persistence.wal.reader.IgniteWalIteratorFactory;
 import org.apache.ignite.internal.processors.cache.persistence.wal.reader.IgniteWalIteratorFactory.IteratorParametersBuilder;
+import org.apache.ignite.internal.processors.cache.persistence.wal.reader.StandaloneGridKernalContext;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersionEx;
-import org.apache.ignite.internal.processors.cacheobject.IgniteCacheObjectProcessor;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteBiTuple;
@@ -76,6 +75,8 @@ import org.junit.runners.Parameterized;
 import static org.apache.ignite.compatibility.IgniteReleasedVersion.VER_2_18_0;
 import static org.apache.ignite.compatibility.IgniteReleasedVersion.since;
 import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.OWNING;
+import static org.apache.ignite.internal.processors.cache.persistence.wal.reader.StandaloneGridKernalContext.closeAllComponents;
+import static org.apache.ignite.internal.processors.cache.persistence.wal.reader.StandaloneGridKernalContext.startAllComponents;
 
 /** Checks that the current version reads WAL records of a released version (the old node) with the same fields. */
 @RunWith(Parameterized.class)
@@ -87,13 +88,13 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     private static final String PLAIN_CACHE_NAME = "wal-record-compatibility-plain-cache";
 
     /** Consistent id, the storage folder name. */
-    private static final String CONSISTENT_ID = "walRecordCompatibilityNode";
+    static final String CONSISTENT_ID = "walRecordCompatibilityNode";
 
-    /** Prefix of the WAL marker record logged before the sample records. */
-    private static final String SAMPLES_BEGIN = "wal-record-compatibility-begin:";
+    /** First dedicated WAL segment containing sample records. */
+    private static final long SAMPLES_FIRST_SEGMENT = 1L;
 
-    /** Name of the WAL marker record logged after the sample records. */
-    private static final String SAMPLES_END = "wal-record-compatibility-end";
+    /** Last dedicated WAL segment containing sample records. */
+    private static final long SAMPLES_LAST_SEGMENT = 2L;
 
     /** Cache key. */
     private static final Integer KEY = 1;
@@ -114,23 +115,16 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         return since(VER_2_18_0);
     }
 
-    /** {@inheritDoc} */
-    @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
-        IgniteConfiguration cfg = super.getConfiguration(igniteInstanceName);
-
-        persistent(cfg);
-
-        return cfg;
-    }
-
-    /** Sample records of each writable class and enum constant, logged to WAL by the old node and replayed by the current one. */
+    /** Sample records of each writable class and enum constant, logged to WAL by the old node and read without starting a node. */
     @Test
     public void testOldRecordsReadByCurrent() throws Exception {
-        startGrid(1, oldVer, cfg -> persistent(cfg), node -> logSampleRecords((IgniteEx)node));
+        String file = tmp.newFile().getPath();
+
+        startGrid(1, oldVer, cfg -> persistent(cfg), node -> saveLines(file, logSampleRecords((IgniteEx)node)));
 
         stopAllGrids();
 
-        verifySampleRecords(startGrid(0));
+        verifySampleRecords(nodeFileTree(CONSISTENT_ID), Files.readAllLines(Paths.get(file)), log);
     }
 
     /** A record in a WAL segment of the old node. Recovery from the WAL of the old node: {@link PersistenceBasicCompatibilityTest}. */
@@ -187,168 +181,130 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         }
     }
 
-    /** Logs every sample record into the WAL of the node across a segment rollover. */
-    static void logSampleRecords(IgniteEx node) {
+    /**
+     * Logs every sample record into dedicated WAL segments {@link #SAMPLES_FIRST_SEGMENT}..{@link #SAMPLES_LAST_SEGMENT}
+     * with a segment rollover in between.
+     *
+     * @return Logged sample names in WAL order.
+     */
+    static List<String> logSampleRecords(IgniteEx node) {
         try {
             node.cluster().state(ClusterState.ACTIVE);
 
             node.getOrCreateCache(CACHE_NAME);
 
-            Map<String, WALRecord> samples = sampleRecords(node);
+            Map<String, WALRecord> samples = WalSampleRecordsFactory.samples(dataEntries(node, CACHE_NAME));
 
             assertFalse("No sample WAL records to log", samples.isEmpty());
 
             GridCacheSharedContext<?, ?> cctx = node.context().cache().context();
 
-            WALPointer endPtr;
+            WALPointer firstPtr = null;
+            WALPointer lastPtr = null;
 
             cctx.database().checkpointReadLock();
 
             try {
-                cctx.wal().log(new ClusterSnapshotRecord(SAMPLES_BEGIN + String.join(",", samples.keySet())));
-
                 int idx = 0;
+                int lastIdx = samples.size() - 1;
                 int switchAt = samples.size() / 2;
 
                 for (WALRecord rec : samples.values()) {
-                    // Writes SWITCH_SEGMENT_RECORD to the current segment and HEADER_RECORD to the next one.
-                    RolloverType rollover = idx++ == switchAt ? RolloverType.CURRENT_SEGMENT : RolloverType.NONE;
+                    // Isolate samples in two dedicated segments with a rollover halfway through.
+                    RolloverType rollover = idx == 0
+                        ? RolloverType.NEXT_SEGMENT
+                        : (idx == switchAt || idx == lastIdx ? RolloverType.CURRENT_SEGMENT : RolloverType.NONE);
 
-                    cctx.wal().log(rec, rollover);
+                    WALPointer ptr = cctx.wal().log(rec, rollover);
+
+                    if (idx == 0)
+                        firstPtr = ptr;
+
+                    lastPtr = ptr;
+                    idx++;
                 }
-
-                endPtr = cctx.wal().log(new ClusterSnapshotRecord(SAMPLES_END));
             }
             finally {
                 cctx.database().checkpointReadUnlock();
             }
 
-            cctx.wal().flush(endPtr, true);
+            assertEquals("Unexpected start segment for sample records", SAMPLES_FIRST_SEGMENT, firstPtr.index());
+            assertEquals("Unexpected end segment for sample records", SAMPLES_LAST_SEGMENT, lastPtr.index());
 
-            // After a checkpoint these synthetic records are not applied to pages on the next start.
-            cctx.database().waitForCheckpoint("WAL compatibility test");
+            cctx.wal().flush(lastPtr, true);
+
+            return new ArrayList<>(samples.keySet());
         }
         catch (Exception e) {
             throw new IgniteException(e);
         }
     }
 
-    /** @return Record types verified by replaying the WAL written in {@link #logSampleRecords}. */
-    static Set<RecordType> verifySampleRecords(IgniteEx node) throws Exception {
-        node.cluster().state(ClusterState.ACTIVE);
-
-        node.getOrCreateCache(CACHE_NAME);
-
-        Map<String, WALRecord> expectedSamples = sampleRecords(node);
-
-        List<String> loggedNames = null;
-        List<WALRecord> replayed = new ArrayList<>();
-        long startSeg = -1;
-        long endSeg = -1;
-        boolean endFound = false;
-
-        try (WALIterator it = node.context().cache().context().wal().replay(new WALPointer(0, 0, 0))) {
-            for (IgniteBiTuple<WALPointer, WALRecord> tup : it) {
-                WALRecord rec = tup.get2();
-
-                if (rec instanceof ClusterSnapshotRecord csr && csr.clusterSnapshotName().startsWith(SAMPLES_BEGIN)) {
-                    assertNull("Duplicate sample start marker in WAL", loggedNames);
-
-                    String list = csr.clusterSnapshotName().substring(SAMPLES_BEGIN.length());
-
-                    loggedNames = list.isEmpty() ? List.of() : List.of(list.split(","));
-                    startSeg = tup.get1().index();
-
-                    continue;
-                }
-
-                if (loggedNames != null) {
-                    if (rec instanceof ClusterSnapshotRecord csr && csr.clusterSnapshotName().equals(SAMPLES_END)) {
-                        endSeg = tup.get1().index();
-                        endFound = true;
-
-                        break;
-                    }
-
-                    replayed.add(rec);
-                }
-            }
-        }
-
-        assertNotNull("Sample start marker was not found in WAL", loggedNames);
-        assertTrue("Sample end marker was not found in WAL", endFound);
+    /**
+     * Reads the dedicated WAL segments written in {@link #logSampleRecords} via {@link IgniteWalIteratorFactory}
+     * without starting an Ignite node, and verifies every logged sample record.
+     *
+     * @return Verified record types.
+     */
+    static Set<RecordType> verifySampleRecords(NodeFileTree ft, List<String> loggedNames, IgniteLogger log) throws Exception {
         assertFalse("No sample WAL records were logged", loggedNames.isEmpty());
-        assertTrue("WAL segment rollover was not traversed", endSeg > startSeg);
-        assertEquals("Replayed sample count differs from logged sample count",
-            loggedNames.size(), replayed.size());
 
-        Set<RecordType> covered = EnumSet.of(RecordType.HEADER_RECORD, RecordType.SWITCH_SEGMENT_RECORD);
-        List<String> diffs = new ArrayList<>();
+        IteratorParametersBuilder params = new IteratorParametersBuilder()
+            .log(log)
+            .fileTree(ft)
+            .filesOrDirs(ft.walArchive(), ft.wal())
+            .from(new WALPointer(SAMPLES_FIRST_SEGMENT, 0, 0))
+            .to(new WALPointer(SAMPLES_LAST_SEGMENT, Integer.MAX_VALUE, 0))
+            .strictBoundsCheck(true);
 
-        for (int i = 0; i < loggedNames.size(); i++) {
-            String name = loggedNames.get(i);
-            WALRecord expected = expectedSamples.get(name);
+        List<WALRecord> replayed = new ArrayList<>();
 
-            assertNotNull("Unknown sample record in WAL: " + name, expected);
-
-            covered.add(expected.type());
-
-            Map<String, String> expFields = WalSampleRecordsFactory.fields(expected);
-
-            // RecordDataV2Serializer reads CDC_DATA_RECORD into DataRecord (type DATA_RECORD_V2).
-            if (expected instanceof CdcDataRecord)
-                expFields.put(WalSampleRecordsFactory.TYPE, RecordType.DATA_RECORD_V2.name());
-
-            List<String> diff = fieldsDiff(expFields, WalSampleRecordsFactory.fields(replayed.get(i)));
-
-            if (!diff.isEmpty())
-                diffs.add(name + ": " + diff);
+        try (WALIterator it = new IgniteWalIteratorFactory(log).iterator(params)) {
+            for (IgniteBiTuple<WALPointer, WALRecord> tup : it)
+                replayed.add(tup.get2());
         }
 
-        assertTrue("Fields of replayed WAL records differ:\n" + String.join("\n", diffs), diffs.isEmpty());
+        assertEquals("Replayed sample count differs from logged sample count", loggedNames.size(), replayed.size());
 
-        return covered;
-    }
+        StandaloneGridKernalContext ctx = new StandaloneGridKernalContext(log, ft);
 
-    /** @return Sample record for each writable record class and each ordinal-serialized enum constant. */
-    private static Map<String, WALRecord> sampleRecords(IgniteEx node) throws Exception {
-        List<DataEntry> entries = dataEntries(node, CACHE_NAME);
+        startAllComponents(ctx);
 
-        Map<String, WALRecord> res = new LinkedHashMap<>();
+        try {
+            CacheObjectContext coCtx = new CacheObjectContext(ctx, null, null, false, false, false, true);
 
-        for (Map.Entry<RecordType, Class<?>> e : WalSampleRecordsFactory.recordClasses().entrySet()) {
-            RecordType type = e.getKey();
+            Map<String, WALRecord> expectedSamples = WalSampleRecordsFactory.samples(dataEntries(CU.cacheId(CACHE_NAME), coCtx));
 
-            // Written and read by the WAL manager itself when opening and rolling over segments.
-            if (type == RecordType.HEADER_RECORD || type == RecordType.SWITCH_SEGMENT_RECORD)
-                continue;
+            Set<RecordType> covered = EnumSet.of(RecordType.HEADER_RECORD, RecordType.SWITCH_SEGMENT_RECORD);
+            List<String> diffs = new ArrayList<>();
 
-            res.put(type.name(), WalSampleRecordsFactory.create(e.getValue(), entries));
+            for (int i = 0; i < loggedNames.size(); i++) {
+                String name = loggedNames.get(i);
+                WALRecord expected = expectedSamples.get(name);
+
+                assertNotNull("Unknown sample record in WAL: " + name, expected);
+
+                covered.add(expected.type());
+
+                Map<String, String> expFields = WalSampleRecordsFactory.fields(expected);
+
+                // RecordDataV2Serializer reads CDC_DATA_RECORD into DataRecord (type DATA_RECORD_V2).
+                if (expected.type() == RecordType.CDC_DATA_RECORD)
+                    expFields.put(WalSampleRecordsFactory.TYPE, RecordType.DATA_RECORD_V2.name());
+
+                List<String> diff = fieldsDiff(expFields, WalSampleRecordsFactory.fields(replayed.get(i)));
+
+                if (!diff.isEmpty())
+                    diffs.add(name + ": " + diff);
+            }
+
+            assertTrue("Fields of replayed WAL records differ:\n" + String.join("\n", diffs), diffs.isEmpty());
+
+            return covered;
         }
-
-        int cacheId = CU.cacheId(CACHE_NAME);
-
-        for (GridDhtPartitionState state : GridDhtPartitionState.values())
-            res.put("GridDhtPartitionState." + state.name(), new PartitionMetaStateRecord(cacheId, 1, state, 0));
-
-        for (TransactionState state : TransactionState.values())
-            res.put("TransactionState." + state.name(), txRecord(state));
-
-        for (ExchangeRecord.Type type : ExchangeRecord.Type.values())
-            res.put("ExchangeRecord.Type." + type.name(), new ExchangeRecord((short)1, type, 1_000L));
-
-        DataEntry base = entries.get(0);
-
-        // DataEntry allows only READ, CREATE, UPDATE and DELETE in WAL.
-        for (GridCacheOperation op : List.of(
-            GridCacheOperation.READ, GridCacheOperation.CREATE, GridCacheOperation.UPDATE, GridCacheOperation.DELETE)) {
-            CacheObject val = op == GridCacheOperation.DELETE ? null : base.value();
-
-            res.put("GridCacheOperation." + op.name(), new DataRecord(new DataEntry(base.cacheId(), base.key(), val, op,
-                base.nearXidVersion(), base.writeVersion(), 0, 1, 5, DataEntry.PRIMARY_FLAG), 1_000L));
+        finally {
+            closeAllComponents(ctx);
         }
-
-        return res;
     }
 
     /** @return Position of the logged {@link #txRecord()}. */
@@ -360,12 +316,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
     /** @return Transaction record with known fields. */
     private static TxRecord txRecord() {
-        return txRecord(TransactionState.PREPARED);
-    }
-
-    /** @return Transaction record in {@code state} with known fields. */
-    private static TxRecord txRecord(TransactionState state) {
-        return new TxRecord(state, new GridCacheVersion(2, 3L, 4, 5), new GridCacheVersion(6, 7L, 8, 9),
+        return new TxRecord(TransactionState.PREPARED, new GridCacheVersion(2, 3L, 4, 5), new GridCacheVersion(6, 7L, 8, 9),
             Map.of((short)1, List.of((short)2, (short)3)), 1_000L);
     }
 
@@ -400,6 +351,16 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         cctx.wal().flush(ptr, true);
 
         return new LoggedRecord(ptr.index(), ptr.fileOffset(), WalSampleRecordsFactory.fields(cctx.wal().read(ptr)));
+    }
+
+    /** Saves text lines to the file. */
+    private static void saveLines(String file, List<String> lines) {
+        try {
+            Files.write(Paths.get(file), lines);
+        }
+        catch (Exception e) {
+            throw new IgniteException(e);
+        }
     }
 
     /** Saves the result of the action to the file. */
@@ -442,26 +403,31 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         return diff;
     }
 
-    /** @return Entries of a data record: an update and a removal. */
+    /** @return Entries of a data record for each WAL-supported {@link GridCacheOperation}. */
     private static List<DataEntry> dataEntries(IgniteEx node, String cacheName) throws IgniteCheckedException {
         int cacheId = CU.cacheId(cacheName);
 
-        CacheObjectContext coCtx = node.context().cache().context().cacheContext(cacheId).cacheObjectContext();
+        return dataEntries(cacheId, node.context().cache().context().cacheContext(cacheId).cacheObjectContext());
+    }
 
-        IgniteCacheObjectProcessor co = node.context().cacheObjects();
-
+    /** @return Entries of a data record for each WAL-supported {@link GridCacheOperation}. */
+    private static List<DataEntry> dataEntries(int cacheId, CacheObjectContext coCtx) throws IgniteCheckedException {
         // Caches serialized bytes for valueBytes(null) in WalSampleRecordsFactory.
-        KeyCacheObject key = co.toCacheKeyObject(coCtx, null, KEY, false);
+        KeyCacheObject key = new KeyCacheObjectImpl(KEY, null, 1);
         key.valueBytes(coCtx);
 
-        CacheObject val = co.toCacheObject(coCtx, VAL, false);
+        CacheObject val = new CacheObjectImpl(VAL, null);
         val.valueBytes(coCtx);
 
         return List.of(
-            new DataEntry(cacheId, key, val, GridCacheOperation.UPDATE, new GridCacheVersion(2, 3L, 4, 5),
-                new GridCacheVersion(6, 7L, 8, 9), Long.MAX_VALUE, 1, 5, DataEntry.PRIMARY_FLAG),
+            new DataEntry(cacheId, key, val, GridCacheOperation.READ, new GridCacheVersion(1, 2L, 3, 4),
+                new GridCacheVersion(5, 6L, 7, 8), 0, 1, 4, DataEntry.PRIMARY_FLAG),
+            new DataEntry(cacheId, key, val, GridCacheOperation.CREATE, new GridCacheVersion(2, 3L, 4, 5),
+                new GridCacheVersion(6, 7L, 8, 9), 1_000L, 1, 5, DataEntry.PRIMARY_FLAG),
+            new DataEntry(cacheId, key, val, GridCacheOperation.UPDATE, new GridCacheVersion(3, 4L, 5, 6),
+                new GridCacheVersion(7, 8L, 9, 10), Long.MAX_VALUE, 1, 6, DataEntry.PRIMARY_FLAG),
             new DataEntry(cacheId, key, null, GridCacheOperation.DELETE, null,
-                new GridCacheVersionEx(10, 11, 12L, new GridCacheVersion(13, 14L, 15, 16)), 0, 1, 6,
+                new GridCacheVersionEx(10, 11, 12L, new GridCacheVersion(13, 14L, 15, 16)), 0, 1, 7,
                 (byte)(DataEntry.PRELOAD_FLAG | DataEntry.FROM_STORE_FLAG)));
     }
 

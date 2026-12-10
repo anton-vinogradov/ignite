@@ -18,6 +18,7 @@
 package org.apache.ignite.compatibility.persistence;
 
 import java.lang.reflect.Array;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
@@ -37,22 +38,18 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.ignite.IgniteException;
-import org.apache.ignite.configuration.DataStorageConfiguration;
-import org.apache.ignite.internal.pagemem.FullPageId;
 import org.apache.ignite.internal.pagemem.wal.record.CacheState;
 import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
 import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
-import org.apache.ignite.internal.pagemem.wal.record.PageSnapshot;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
-import org.apache.ignite.internal.pagemem.wal.record.delta.MetaPageInitRecord;
-import org.apache.ignite.internal.pagemem.wal.record.delta.PartitionMetaStateRecord;
 import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.CacheObjectValueContext;
 import org.apache.ignite.internal.processors.cache.persistence.tree.io.BPlusIO;
@@ -63,7 +60,7 @@ import org.apache.ignite.lang.IgniteBiTuple;
 import org.apache.ignite.lang.IgniteProductVersion;
 import org.jetbrains.annotations.Nullable;
 
-/** Creates a WAL record of each class with every field set, and lists the field values of a record. */
+/** Creates sample WAL records with random field values by field type, and extracts field values of a record. */
 public class WalSampleRecordsFactory {
     /** Ignite package. */
     private static final String IGNITE_PKG = "org.apache.ignite.";
@@ -79,11 +76,38 @@ public class WalSampleRecordsFactory {
     static final Set<String> NOT_WRITTEN = Set.of(
         "BTREE_FORWARD_PAGE_SPLIT", "BTREE_PAGE_INNER_REPLACE", "BTREE_PAGE_MERGE", "ENCRYPTED_RECORD", "MASTER_KEY_CHANGE_RECORD");
 
+    /** In-memory derived or deprecated fields that are not stored in unencrypted WAL records. */
+    private static final Set<String> IGNORED_FIELDS = Set.of(
+        "FullPageId.effectivePageId",
+        "MetaPageInitRecord.newPageId",
+        "PageSnapshot.realPageSize",
+        "PartitionMetaStateRecord.updateCounter");
+
     /** IO of B+tree rows. */
     private static final BPlusIO<?> ROW_IO = DataInnerIO.VERSIONS.forVersion(1);
 
     /** Size of a collection. */
     private static final int ELEM_CNT = 2;
+
+    /** @return Sample record for each writable record class and each enum constant accepted by record constructors or fields. */
+    static Map<String, WALRecord> samples(List<DataEntry> entries) throws Exception {
+        Map<String, WALRecord> res = new LinkedHashMap<>();
+
+        for (Map.Entry<RecordType, Class<?>> e : recordClasses().entrySet()) {
+            RecordType type = e.getKey();
+            Class<?> cls = e.getValue();
+
+            // Written and read by the WAL manager itself when opening and rolling over segments.
+            if (type == RecordType.HEADER_RECORD || type == RecordType.SWITCH_SEGMENT_RECORD)
+                continue;
+
+            res.put(type.name(), create(cls, entries));
+
+            addEnumSamples(cls, entries, res);
+        }
+
+        return res;
+    }
 
     /** @return Record classes that a node writes, by type. */
     static Map<RecordType, Class<?>> recordClasses() throws Exception {
@@ -107,7 +131,7 @@ public class WalSampleRecordsFactory {
         return res;
     }
 
-    /** @return Record with every field set; {@code entries} go into data records. */
+    /** @return Record with every serialized field set to a random value matching its type. */
     static WALRecord create(Class<?> cls, List<DataEntry> entries) throws Exception {
         return (WALRecord)fill(GridUnsafe.allocateInstance(cls), null, entries);
     }
@@ -121,6 +145,53 @@ public class WalSampleRecordsFactory {
         addFields(rec, "", res);
 
         return res;
+    }
+
+    /** Adds a sample record per constant for any enum accepted by {@code cls} constructors or fields. */
+    private static void addEnumSamples(Class<?> cls, List<DataEntry> entries, Map<String, WALRecord> res) throws Exception {
+        Constructor<?> enumCtor = Arrays.stream(cls.getDeclaredConstructors())
+            .filter(c -> Arrays.stream(c.getParameterTypes()).anyMatch(Class::isEnum))
+            .max(Comparator.comparingInt(Constructor::getParameterCount))
+            .orElse(null);
+
+        if (enumCtor != null) {
+            enumCtor.setAccessible(true);
+
+            Class<?>[] rawTypes = enumCtor.getParameterTypes();
+            Type[] genTypes = enumCtor.getGenericParameterTypes();
+
+            for (int p = 0; p < rawTypes.length; p++) {
+                if (!rawTypes[p].isEnum())
+                    continue;
+
+                for (Object constant : rawTypes[p].getEnumConstants()) {
+                    String name = cls.getSimpleName() + '.' + ((Enum<?>)constant).name();
+                    Object[] args = new Object[genTypes.length];
+
+                    for (int j = 0; j < genTypes.length; j++)
+                        args[j] = j == p ? constant : value(genTypes[j], name + ".arg" + j, entries);
+
+                    res.put(name, (WALRecord)enumCtor.newInstance(args));
+                }
+            }
+        }
+
+        for (Field fld : instanceFields(GridUnsafe.allocateInstance(cls)).values()) {
+            if (!fld.getType().isEnum())
+                continue;
+
+            for (Object constant : fld.getType().getEnumConstants()) {
+                String name = cls.getSimpleName() + '.' + ((Enum<?>)constant).name();
+
+                if (!res.containsKey(name)) {
+                    WALRecord rec = create(cls, entries);
+
+                    fld.set(rec, constant);
+
+                    res.put(name, rec);
+                }
+            }
+        }
     }
 
     /** @return Names of the classes located with {@link WALRecord}. */
@@ -142,15 +213,16 @@ public class WalSampleRecordsFactory {
         }
     }
 
-    /** @return Non-shadowed instance fields, except the ones of {@link WALRecord} itself or network {@code AbstractMessage}. */
+    /** @return Non-shadowed serialized instance fields of {@code obj}. */
     private static Map<String, Field> instanceFields(Object obj) {
         Map<String, Field> res = new LinkedHashMap<>();
+        String owner = obj.getClass().getSimpleName();
 
         for (Class<?> cls = obj.getClass();
              cls != WALRecord.class && cls != Object.class && !"AbstractMessage".equals(cls.getSimpleName());
              cls = cls.getSuperclass()) {
             for (Field fld : cls.getDeclaredFields()) {
-                if (!Modifier.isStatic(fld.getModifiers())) {
+                if (!Modifier.isStatic(fld.getModifiers()) && !IGNORED_FIELDS.contains(owner + '.' + fld.getName())) {
                     fld.setAccessible(true);
 
                     res.putIfAbsent(fld.getName(), fld);
@@ -161,45 +233,22 @@ public class WalSampleRecordsFactory {
         return res;
     }
 
-    /** @return The object with every field set. */
+    /** @return The object with every serialized field set to a random value matching its type. */
     private static Object fill(Object obj, @Nullable String path, List<DataEntry> entries) throws Exception {
-        Map<String, Field> fields = instanceFields(obj);
-
-        for (Field fld : fields.values()) {
+        for (Field fld : instanceFields(obj).values()) {
             String fldPath = (path == null ? fld.getDeclaringClass().getSimpleName() : path) + '.' + fld.getName();
 
-            fld.set(obj, fieldValue(obj, fld, fldPath, entries));
-        }
+            Object val = obj instanceof DataRecord && fld.getType() == Object.class
+                ? entries
+                : value(fld.getGenericType(), fldPath, entries);
 
-        // META_PAGE_INIT stores only pageId in WAL and initializes newPageId from it on read.
-        if (obj instanceof MetaPageInitRecord rec)
-            fields.get("newPageId").set(rec, rec.pageId());
+            fld.set(obj, val);
+        }
 
         return obj;
     }
 
-    /** @return Non-default value for the field, respecting WAL format constraints. */
-    private static Object fieldValue(Object obj, Field fld, String path, List<DataEntry> entries) throws Exception {
-        // Unencrypted PAGE_RECORD stores DFLT_PAGE_SIZE bytes and initializes realPageSize to DFLT_PAGE_SIZE on read.
-        if (obj instanceof PageSnapshot) {
-            if (fld.getType() == byte[].class)
-                return bytes(Integer.toUnsignedLong(path.hashCode()), DataStorageConfiguration.DFLT_PAGE_SIZE);
-
-            if ("realPageSize".equals(fld.getName()))
-                return DataStorageConfiguration.DFLT_PAGE_SIZE;
-        }
-
-        // PART_META_UPDATE_STATE always writes 0 for the deprecated updateCounter field.
-        if (obj instanceof PartitionMetaStateRecord && "updateCounter".equals(fld.getName()))
-            return 0L;
-
-        if (obj instanceof DataRecord && fld.getType() == Object.class)
-            return entries;
-
-        return value(fld.getGenericType(), path, entries);
-    }
-
-    /** @return Non-default value of the type. */
+    /** @return Deterministic random non-default value matching {@code type}. */
     private static Object value(Type type, String path, List<DataEntry> entries) throws Exception {
         if (type instanceof ParameterizedType paramType) {
             Class<?> raw = (Class<?>)paramType.getRawType();
@@ -233,54 +282,73 @@ public class WalSampleRecordsFactory {
 
         Class<?> cls = (Class<?>)type;
 
-        long seed = Integer.toUnsignedLong(path.hashCode());
+        Random rnd = new Random(path.hashCode());
 
-        if (cls == boolean.class)
+        // Always true so it differs from the default false.
+        if (cls == boolean.class || cls == Boolean.class)
             return true;
 
-        // Small: may be an ordinal.
+        // Small positive value: may be an ordinal.
         if (cls == byte.class || cls == Byte.class)
-            return (byte)(1 + seed % 3);
+            return (byte)(1 + rnd.nextInt(3));
 
-        if (cls == Short.class)
-            return (short)(1 + seed % 1_000);
+        if (cls == short.class || cls == Short.class)
+            return (short)(1 + rnd.nextInt(1_000));
 
-        // Fits in an unsigned byte (e.g. DataPageRemoveRecord.itemId, GroupKeyEncrypted.id).
+        // Fits in an unsigned byte for 1-byte int fields in WAL.
         if (cls == int.class || cls == Integer.class)
-            return (int)(1 + seed % 250);
+            return 1 + rnd.nextInt(250);
 
-        if (cls == long.class)
-            return 1 + seed % 1_000_000;
+        if (cls == long.class || cls == Long.class)
+            return 1L + rnd.nextInt(1_000_000);
 
         if (cls == String.class)
-            return path;
+            return path + '-' + rnd.nextInt(1_000);
 
         if (cls == UUID.class)
-            return new UUID(seed, seed + 1);
+            return new UUID(rnd.nextLong(), rnd.nextLong());
 
-        // A B+tree row.
-        if (cls == byte[].class)
-            return bytes(seed, ROW_IO.getItemSize());
+        if (cls == byte[].class) {
+            byte[] bytes = new byte[ROW_IO.getItemSize()];
+
+            rnd.nextBytes(bytes);
+
+            return bytes;
+        }
 
         if (cls.isEnum()) {
             Object[] consts = cls.getEnumConstants();
 
-            return consts[(int)(1 + seed % (consts.length - 1))];
+            return consts[consts.length == 1 ? 0 : 1 + rnd.nextInt(consts.length - 1)];
         }
 
-        // Must be a registered IO.
         if (BPlusIO.class.isAssignableFrom(cls))
             return ROW_IO;
 
-        if (cls == IgniteProductVersion.class)
-            return new IgniteProductVersion((byte)1, (byte)2, (byte)3, seed, bytes(seed, IgniteProductVersion.REV_HASH_SIZE));
+        if (cls == IgniteProductVersion.class) {
+            byte[] revHash = new byte[IgniteProductVersion.REV_HASH_SIZE];
 
-        // Partitions must ascend.
+            rnd.nextBytes(revHash);
+
+            return new IgniteProductVersion(
+                (byte)(1 + rnd.nextInt(10)),
+                (byte)(1 + rnd.nextInt(10)),
+                (byte)(1 + rnd.nextInt(10)),
+                1L + rnd.nextInt(1_000_000),
+                revHash);
+        }
+
         if (cls == CacheState.class) {
             CacheState state = new CacheState(ELEM_CNT);
+            int basePart = 1 + rnd.nextInt(1_000);
 
-            for (int i = 0; i < ELEM_CNT; i++)
-                state.addPartitionState((int)(1 + seed % 1_000) + i, 1 + seed % 10_000, 1 + seed % 100_000, (byte)(1 + seed % 3));
+            for (int i = 0; i < ELEM_CNT; i++) {
+                state.addPartitionState(
+                    basePart + i,
+                    1L + rnd.nextInt(10_000),
+                    1L + rnd.nextInt(100_000),
+                    (byte)(1 + rnd.nextInt(3)));
+            }
 
             return state;
         }
@@ -338,8 +406,6 @@ public class WalSampleRecordsFactory {
         }
         else if (obj instanceof CacheObject)
             res.put(path, ((CacheObject)obj).cacheObjectType() + ":" + Arrays.toString(((CacheObject)obj).valueBytes(null)));
-        else if (obj instanceof FullPageId id)
-            res.put(path, id.groupId() + ":" + id.pageId());
         else if (obj instanceof PageIO)
             res.put(path, ((PageIO)obj).getType() + ":" + ((PageIO)obj).getVersion());
         // A context of cache objects is not data.
@@ -353,15 +419,5 @@ public class WalSampleRecordsFactory {
                 addFields(val, path.isEmpty() ? fld.getName() : path + '.' + fld.getName(), res);
             }
         }
-    }
-
-    /** @return Bytes derived from the seed. */
-    private static byte[] bytes(long seed, int len) {
-        byte[] bytes = new byte[len];
-
-        for (int i = 0; i < len; i++)
-            bytes[i] = (byte)(seed + i);
-
-        return bytes;
     }
 }
