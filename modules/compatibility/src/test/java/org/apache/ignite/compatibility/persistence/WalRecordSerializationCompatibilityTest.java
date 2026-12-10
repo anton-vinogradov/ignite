@@ -17,19 +17,17 @@
 
 package org.apache.ignite.compatibility.persistence;
 
-import java.io.File;
 import java.io.Serializable;
-import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Paths;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.EnumSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
+import java.util.Set;
 import java.util.concurrent.Callable;
-import java.util.stream.Stream;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.cluster.ClusterState;
@@ -40,12 +38,15 @@ import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.encryption.AbstractEncryptionTest;
 import org.apache.ignite.internal.pagemem.wal.WALIterator;
+import org.apache.ignite.internal.pagemem.wal.record.CdcDataRecord;
 import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
 import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
 import org.apache.ignite.internal.pagemem.wal.record.ExchangeRecord;
+import org.apache.ignite.internal.pagemem.wal.record.RolloverType;
 import org.apache.ignite.internal.pagemem.wal.record.TxRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
+import org.apache.ignite.internal.pagemem.wal.record.delta.ClusterSnapshotRecord;
 import org.apache.ignite.internal.pagemem.wal.record.delta.PartitionMetaStateRecord;
 import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.CacheObjectContext;
@@ -53,21 +54,15 @@ import org.apache.ignite.internal.processors.cache.GridCacheOperation;
 import org.apache.ignite.internal.processors.cache.GridCacheSharedContext;
 import org.apache.ignite.internal.processors.cache.KeyCacheObject;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState;
-import org.apache.ignite.internal.processors.cache.persistence.file.FileIO;
-import org.apache.ignite.internal.processors.cache.persistence.wal.ByteBufferExpander;
-import org.apache.ignite.internal.processors.cache.persistence.wal.SegmentEofException;
 import org.apache.ignite.internal.processors.cache.persistence.wal.WALPointer;
-import org.apache.ignite.internal.processors.cache.persistence.wal.io.SimpleFileInput;
 import org.apache.ignite.internal.processors.cache.persistence.wal.reader.IgniteWalIteratorFactory;
 import org.apache.ignite.internal.processors.cache.persistence.wal.reader.IgniteWalIteratorFactory.IteratorParametersBuilder;
-import org.apache.ignite.internal.processors.cache.persistence.wal.serializer.RecordSerializer;
-import org.apache.ignite.internal.processors.cache.persistence.wal.serializer.RecordSerializerFactoryImpl;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersionEx;
 import org.apache.ignite.internal.processors.cacheobject.IgniteCacheObjectProcessor;
-import org.apache.ignite.internal.util.GridUnsafe;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.U;
+import org.apache.ignite.lang.IgniteBiTuple;
 import org.apache.ignite.lang.IgniteInClosure;
 import org.apache.ignite.spi.encryption.keystore.KeystoreEncryptionSpi;
 import org.apache.ignite.transactions.TransactionState;
@@ -94,6 +89,12 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     /** Consistent id, the storage folder name. */
     private static final String CONSISTENT_ID = "walRecordCompatibilityNode";
 
+    /** Prefix of the WAL marker record logged before the sample records. */
+    private static final String SAMPLES_BEGIN = "wal-record-compatibility-begin:";
+
+    /** Name of the WAL marker record logged after the sample records. */
+    private static final String SAMPLES_END = "wal-record-compatibility-end";
+
     /** Cache key. */
     private static final Integer KEY = 1;
 
@@ -113,35 +114,29 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         return since(VER_2_18_0);
     }
 
-    /** A record of each class, serialized by the old node. */
+    /** {@inheritDoc} */
+    @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
+        IgniteConfiguration cfg = super.getConfiguration(igniteInstanceName);
+
+        persistent(cfg);
+
+        return cfg;
+    }
+
+    /** Sample records of each writable class and enum constant, logged to WAL by the old node and replayed by the current one. */
     @Test
     public void testOldRecordsReadByCurrent() throws Exception {
-        String file = tmp.newFile().getPath();
-
-        startGrid(1, oldVer, cfg -> persistent(cfg), node -> saveResult(file, () -> serializeRecords((IgniteEx)node)));
+        startGrid(1, oldVer, cfg -> persistent(cfg), node -> logSampleRecords((IgniteEx)node));
 
         stopAllGrids();
 
-        SerializedRecords old = U.fromBytes(Files.readAllBytes(Paths.get(file)));
-
-        assertFalse("Old node serialized no WAL records", old.bytes().isEmpty());
-
         IgniteEx cur = startGrid(0);
+
+        cur.cluster().state(ClusterState.ACTIVE);
 
         cur.getOrCreateCache(CACHE_NAME);
 
-        for (Map.Entry<Integer, byte[]> e : old.bytes().entrySet()) {
-            RecordType type = RecordType.fromIndex(e.getKey());
-
-            assertNotNull("Unknown WAL record type: " + e.getKey(), type);
-
-            assertSameFields(old.fields().get(e.getKey()), readFields(cur, old.serVer(), type, e.getValue()));
-        }
-
-        Map<String, List<String>> enums = enumConstants();
-
-        old.enums().forEach((cls, consts) ->
-            assertEquals(cls + " constants by number", consts, enums.get(cls).subList(0, consts.size())));
+        verifySampleRecords(cur);
     }
 
     /** A record in a WAL segment of the old node. Recovery from the WAL of the old node: {@link PersistenceBasicCompatibilityTest}. */
@@ -198,31 +193,158 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         }
     }
 
-    /** @return A record of each class, serialized and read back by the node. */
-    static SerializedRecords serializeRecords(IgniteEx node) throws Exception {
-        node.cluster().state(ClusterState.ACTIVE);
+    /** Logs every sample record into the WAL of the node across a segment rollover. */
+    static void logSampleRecords(IgniteEx node) {
+        try {
+            node.cluster().state(ClusterState.ACTIVE);
 
-        node.getOrCreateCache(CACHE_NAME);
+            node.getOrCreateCache(CACHE_NAME);
 
-        int serVer = node.context().cache().context().wal().serializerVersion();
+            Map<String, WALRecord> samples = sampleRecords(node);
 
+            assertFalse("No sample WAL records to log", samples.isEmpty());
+
+            GridCacheSharedContext<?, ?> cctx = node.context().cache().context();
+
+            WALPointer endPtr;
+
+            cctx.database().checkpointReadLock();
+
+            try {
+                cctx.wal().log(new ClusterSnapshotRecord(SAMPLES_BEGIN + String.join(",", samples.keySet())));
+
+                int idx = 0;
+                int switchAt = samples.size() / 2;
+
+                for (WALRecord rec : samples.values()) {
+                    // Writes SWITCH_SEGMENT_RECORD to the current segment and HEADER_RECORD to the next one.
+                    RolloverType rollover = idx++ == switchAt ? RolloverType.CURRENT_SEGMENT : RolloverType.NONE;
+
+                    cctx.wal().log(rec, rollover);
+                }
+
+                endPtr = cctx.wal().log(new ClusterSnapshotRecord(SAMPLES_END));
+            }
+            finally {
+                cctx.database().checkpointReadUnlock();
+            }
+
+            cctx.wal().flush(endPtr, true);
+
+            // After a checkpoint these synthetic records are not applied to pages on the next start.
+            cctx.database().waitForCheckpoint("WAL compatibility test");
+        }
+        catch (Exception e) {
+            throw new IgniteException(e);
+        }
+    }
+
+    /** @return Record types verified by replaying the WAL written in {@link #logSampleRecords}. */
+    static Set<RecordType> verifySampleRecords(IgniteEx node) throws Exception {
+        Map<String, WALRecord> curSamples = sampleRecords(node);
+
+        List<String> writtenNames = null;
+        List<WALRecord> readRecords = new ArrayList<>();
+        long startSeg = -1;
+        long endSeg = -1;
+        boolean endFound = false;
+
+        try (WALIterator it = node.context().cache().context().wal().replay(new WALPointer(0, 0, 0))) {
+            for (IgniteBiTuple<WALPointer, WALRecord> tup : it) {
+                WALRecord rec = tup.get2();
+
+                if (rec instanceof ClusterSnapshotRecord csr && csr.clusterSnapshotName().startsWith(SAMPLES_BEGIN)) {
+                    String list = csr.clusterSnapshotName().substring(SAMPLES_BEGIN.length());
+
+                    writtenNames = list.isEmpty() ? List.of() : List.of(list.split(","));
+                    startSeg = tup.get1().index();
+
+                    continue;
+                }
+
+                if (writtenNames != null) {
+                    if (rec instanceof ClusterSnapshotRecord csr && csr.clusterSnapshotName().equals(SAMPLES_END)) {
+                        endSeg = tup.get1().index();
+                        endFound = true;
+
+                        break;
+                    }
+
+                    readRecords.add(rec);
+                }
+            }
+        }
+
+        assertNotNull("Sample start marker was not found in WAL", writtenNames);
+        assertTrue("Sample end marker was not found in WAL", endFound);
+        assertFalse("No sample WAL records were logged", writtenNames.isEmpty());
+        assertTrue("WAL segment rollover was not traversed", endSeg > startSeg);
+        assertEquals("Replayed sample count differs from logged sample count",
+            writtenNames.size(), readRecords.size());
+
+        Set<RecordType> covered = EnumSet.of(RecordType.HEADER_RECORD, RecordType.SWITCH_SEGMENT_RECORD);
+
+        for (int i = 0; i < writtenNames.size(); i++) {
+            String name = writtenNames.get(i);
+            WALRecord expected = curSamples.get(name);
+
+            assertNotNull("Unknown sample record in WAL: " + name, expected);
+
+            covered.add(expected.type());
+
+            Map<String, String> expFields = WalSampleRecordsFactory.fields(expected);
+
+            // RecordDataV2Serializer reads CDC_DATA_RECORD into DataRecord (type DATA_RECORD_V2).
+            if (expected instanceof CdcDataRecord)
+                expFields.put(WalSampleRecordsFactory.TYPE, RecordType.DATA_RECORD_V2.name());
+
+            assertSameFields(name, expFields, WalSampleRecordsFactory.fields(readRecords.get(i)));
+        }
+
+        return covered;
+    }
+
+    /** @return Sample record for each writable record class and each ordinal-serialized enum constant. */
+    private static Map<String, WALRecord> sampleRecords(IgniteEx node) throws Exception {
         List<DataEntry> entries = dataEntries(node, CACHE_NAME);
 
-        Map<Integer, byte[]> bytes = new TreeMap<>();
-        Map<Integer, Map<String, String>> fields = new TreeMap<>();
+        Map<String, WALRecord> res = new LinkedHashMap<>();
 
         for (Map.Entry<RecordType, Class<?>> e : WalSampleRecordsFactory.recordClasses().entrySet()) {
             RecordType type = e.getKey();
 
-            WALRecord rec = WalSampleRecordsFactory.create(e.getValue(), entries);
+            // Written and read by the WAL manager itself when opening and rolling over segments.
+            if (type == RecordType.HEADER_RECORD || type == RecordType.SWITCH_SEGMENT_RECORD)
+                continue;
 
-            byte[] serialized = serialize(serializer(node, serVer, type), rec);
-
-            bytes.put(type.index(), serialized);
-            fields.put(type.index(), readFields(node, serVer, type, serialized));
+            res.put(type.name(), WalSampleRecordsFactory.create(e.getValue(), entries));
         }
 
-        return new SerializedRecords(serVer, bytes, fields, enumConstants());
+        int cacheId = CU.cacheId(CACHE_NAME);
+
+        for (GridDhtPartitionState state : GridDhtPartitionState.values())
+            res.put("GridDhtPartitionState." + state.name(), new PartitionMetaStateRecord(cacheId, 1, state, 0));
+
+        for (TransactionState state : TransactionState.values()) {
+            res.put("TransactionState." + state.name(), new TxRecord(state,
+                new GridCacheVersion(2, 3L, 4, 5), new GridCacheVersion(6, 7L, 8, 9),
+                Map.of((short)1, List.of((short)2, (short)3)), 1_000L));
+        }
+
+        for (ExchangeRecord.Type type : ExchangeRecord.Type.values())
+            res.put("ExchangeRecord.Type." + type.name(), new ExchangeRecord((short)1, type, 1_000L));
+
+        DataEntry base = entries.get(0);
+
+        for (GridCacheOperation op : List.of(
+            GridCacheOperation.READ, GridCacheOperation.CREATE, GridCacheOperation.UPDATE, GridCacheOperation.DELETE)) {
+            CacheObject val = op == GridCacheOperation.DELETE ? null : base.value();
+
+            res.put("GridCacheOperation." + op.name(), new DataRecord(new DataEntry(base.cacheId(), base.key(), val, op,
+                base.nearXidVersion(), base.writeVersion(), 0, 1, 5, DataEntry.PRIMARY_FLAG), 1_000L));
+        }
+
+        return res;
     }
 
     /** @return Position of the logged {@link #txRecord()}. */
@@ -293,10 +415,15 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
     /** Each expected field must have the same value; other fields are allowed. */
     private static void assertSameFields(Map<String, String> expected, Map<String, String> actual) {
+        assertSameFields(expected.get(WalSampleRecordsFactory.TYPE), expected, actual);
+    }
+
+    /** Each expected field must have the same value; other fields are allowed. */
+    private static void assertSameFields(String sample, Map<String, String> expected, Map<String, String> actual) {
         List<String> diff = fieldsDiff(expected, actual);
 
         if (!diff.isEmpty())
-            fail("Fields of the WAL record differ [type=" + expected.get(WalSampleRecordsFactory.TYPE) + "]: " + diff);
+            fail("Fields of the WAL record differ [sample=" + sample + "]: " + diff);
     }
 
     /** @return Expected fields that are absent from the actual ones or have another value there. */
@@ -311,59 +438,8 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         return diff;
     }
 
-    /** @return Fields of the record read from the bytes. */
-    private static Map<String, String> readFields(IgniteEx node, int serVer, RecordType type, byte[] bytes) throws Exception {
-        try {
-            return WalSampleRecordsFactory.fields(deserialize(serializer(node, serVer, type), bytes));
-        }
-        catch (Exception e) {
-            // The reader stops at a switch segment record.
-            if (e instanceof SegmentEofException && type == RecordType.SWITCH_SEGMENT_RECORD)
-                return Map.of("segment end", "true");
-
-            throw new IgniteCheckedException("Failed to read a WAL record [type=" + type + ']', e);
-        }
-    }
-
-    /** @return Serializer: only version 1 writes header records. */
-    private static RecordSerializer serializer(IgniteEx node, int serVer, RecordType type) throws IgniteCheckedException {
-        return new RecordSerializerFactoryImpl(node.context().cache().context())
-            .createSerializer(type == RecordType.HEADER_RECORD ? 1 : serVer);
-    }
-
-    /** @return Bytes of the record as in a WAL segment. */
-    private static byte[] serialize(RecordSerializer ser, WALRecord rec) throws IgniteCheckedException {
-        int size = ser.size(rec);
-
-        rec.size(size);
-        rec.position(new WALPointer(0, 0, size));
-
-        ByteBuffer buf = ByteBuffer.allocate(size).order(GridUnsafe.NATIVE_BYTE_ORDER);
-
-        ser.writeRecord(rec, buf);
-
-        return buf.array();
-    }
-
-    /** @return Record read from the bytes through a temporary file. */
-    private static WALRecord deserialize(RecordSerializer ser, byte[] bytes) throws Exception {
-        File file = File.createTempFile("wal-record-compat-", ".wal");
-
-        try {
-            Files.write(file.toPath(), bytes);
-
-            try (FileIO io = new DataStorageConfiguration().getFileIOFactory().create(file, StandardOpenOption.READ);
-                 ByteBufferExpander buf = new ByteBufferExpander(4 * 1024, GridUnsafe.NATIVE_BYTE_ORDER)) {
-                return ser.readRecord(new SimpleFileInput(io, buf), new WALPointer(0, 0, 0));
-            }
-        }
-        finally {
-            U.delete(file);
-        }
-    }
-
     /** @return Entries of a data record: an update and a removal. */
-    private static List<DataEntry> dataEntries(IgniteEx node, String cacheName) {
+    private static List<DataEntry> dataEntries(IgniteEx node, String cacheName) throws IgniteCheckedException {
         int cacheId = CU.cacheId(cacheName);
 
         CacheObjectContext coCtx = node.context().cache().context().cacheContext(cacheId).cacheObjectContext();
@@ -371,8 +447,10 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         IgniteCacheObjectProcessor co = node.context().cacheObjects();
 
         KeyCacheObject key = co.toCacheKeyObject(coCtx, null, KEY, false);
+        key.valueBytes(coCtx);
 
         CacheObject val = co.toCacheObject(coCtx, VAL, false);
+        val.valueBytes(coCtx);
 
         return List.of(
             new DataEntry(cacheId, key, val, GridCacheOperation.UPDATE, new GridCacheVersion(2, 3L, 4, 5),
@@ -384,30 +462,11 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
     /** Makes the node persistent. */
     static void persistent(IgniteConfiguration cfg) {
+        cfg.setLocalHost("127.0.0.1");
         cfg.setConsistentId(CONSISTENT_ID);
         cfg.setDataStorageConfiguration(new DataStorageConfiguration()
             .setDefaultDataRegionConfiguration(new DataRegionConfiguration().setPersistenceEnabled(true)));
     }
-
-    /** @return Constant names of the enums that records keep by number. */
-    private static Map<String, List<String>> enumConstants() {
-        Map<String, List<String>> res = new TreeMap<>();
-
-        for (Class<? extends Enum<?>> cls : List.of(
-            GridDhtPartitionState.class, TransactionState.class, GridCacheOperation.class, ExchangeRecord.Type.class)) {
-            res.put(cls.getName(), Stream.of(cls.getEnumConstants()).map(Enum::name).toList());
-        }
-
-        return res;
-    }
-
-    /** Result of {@link #serializeRecords}. */
-    record SerializedRecords(
-        int serVer,
-        Map<Integer, byte[]> bytes,
-        Map<Integer, Map<String, String>> fields,
-        Map<String, List<String>> enums
-    ) implements Serializable {}
 
     /** Position of a logged record and its fields. */
     private record LoggedRecord(long idx, int off, Map<String, String> fields) implements Serializable {}

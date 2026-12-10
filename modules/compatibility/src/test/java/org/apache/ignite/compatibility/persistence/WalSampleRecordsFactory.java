@@ -42,10 +42,16 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.ignite.IgniteException;
+import org.apache.ignite.configuration.DataStorageConfiguration;
+import org.apache.ignite.internal.pagemem.FullPageId;
 import org.apache.ignite.internal.pagemem.wal.record.CacheState;
 import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
+import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
+import org.apache.ignite.internal.pagemem.wal.record.PageSnapshot;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
+import org.apache.ignite.internal.pagemem.wal.record.delta.MetaPageInitRecord;
+import org.apache.ignite.internal.pagemem.wal.record.delta.PartitionMetaStateRecord;
 import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.CacheObjectValueContext;
 import org.apache.ignite.internal.processors.cache.persistence.tree.io.BPlusIO;
@@ -55,6 +61,8 @@ import org.apache.ignite.internal.util.GridUnsafe;
 import org.apache.ignite.lang.IgniteBiTuple;
 import org.apache.ignite.lang.IgniteProductVersion;
 import org.jetbrains.annotations.Nullable;
+
+import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.OWNING;
 
 /** Creates a WAL record of each class with every field set, and lists the field values of a record. */
 public class WalSampleRecordsFactory {
@@ -102,6 +110,17 @@ public class WalSampleRecordsFactory {
 
     /** @return Record with every field set; {@code entries} go into data records. */
     static WALRecord create(Class<?> cls, List<DataEntry> entries) throws Exception {
+        if (cls == PageSnapshot.class) {
+            return new PageSnapshot(new FullPageId(1L, 2),
+                bytes(1L, DataStorageConfiguration.DFLT_PAGE_SIZE), DataStorageConfiguration.DFLT_PAGE_SIZE);
+        }
+
+        if (cls == MetaPageInitRecord.class)
+            return new MetaPageInitRecord(1, 2L, 3, 4, 5L, 6L);
+
+        if (cls == PartitionMetaStateRecord.class)
+            return new PartitionMetaStateRecord(1, 2, OWNING, 0);
+
         return (WALRecord)fill(GridUnsafe.allocateInstance(cls), null, entries);
     }
 
@@ -135,11 +154,13 @@ public class WalSampleRecordsFactory {
         }
     }
 
-    /** @return Instance fields, except the ones of {@link WALRecord} itself. */
+    /** @return Instance fields, except the ones of {@link WALRecord} itself or network {@code AbstractMessage}. */
     private static List<Field> instanceFields(Object obj) {
         List<Field> res = new ArrayList<>();
 
-        for (Class<?> cls = obj.getClass(); cls != WALRecord.class && cls != Object.class; cls = cls.getSuperclass()) {
+        for (Class<?> cls = obj.getClass();
+             cls != WALRecord.class && cls != Object.class && !"AbstractMessage".equals(cls.getSimpleName());
+             cls = cls.getSuperclass()) {
             for (Field fld : cls.getDeclaredFields()) {
                 if (!Modifier.isStatic(fld.getModifiers())) {
                     fld.setAccessible(true);
@@ -209,8 +230,9 @@ public class WalSampleRecordsFactory {
         if (cls == Short.class)
             return (short)(1 + seed % 1_000);
 
+        // Fits in an unsigned byte (e.g. DataPageRemoveRecord.itemId, GroupKeyEncrypted.id).
         if (cls == int.class || cls == Integer.class)
-            return (int)(1 + seed % 10_000);
+            return (int)(1 + seed % 250);
 
         if (cls == long.class)
             return 1 + seed % 1_000_000;
@@ -312,8 +334,11 @@ public class WalSampleRecordsFactory {
             if (!obj.getClass().getName().startsWith(IGNITE_PKG))
                 throw new IgniteException("No rule to tell the value of a field [field=" + path + ", type=" + obj.getClass() + ']');
 
-            for (Field fld : instanceFields(obj))
-                addFields(fld.get(obj), path.isEmpty() ? fld.getName() : path + '.' + fld.getName(), res);
+            for (Field fld : instanceFields(obj)) {
+                Object val = obj instanceof DataRecord rec && fld.getType() == Object.class ? rec.writeEntries() : fld.get(obj);
+
+                addFields(val, path.isEmpty() ? fld.getName() : path + '.' + fld.getName(), res);
+            }
         }
     }
 
