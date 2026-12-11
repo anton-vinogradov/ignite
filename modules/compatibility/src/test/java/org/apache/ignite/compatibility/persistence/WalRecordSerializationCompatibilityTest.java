@@ -62,7 +62,6 @@ import org.junit.runners.Parameterized;
 
 import static org.apache.ignite.compatibility.IgniteReleasedVersion.VER_2_18_0;
 import static org.apache.ignite.compatibility.IgniteReleasedVersion.since;
-import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.recordFields;
 import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.OWNING;
 
 /**
@@ -78,8 +77,11 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     /** First dedicated WAL segment isolating test records from startup records in segment 0. */
     private static final long FIRST_SEGMENT = 1L;
 
-    /** Last dedicated WAL segment for sample records, forcing the reader across a segment rollover boundary. */
-    private static final long SAMPLES_LAST_SEGMENT = 2L;
+    /** Dedicated WAL segment count for sample records, forcing the reader across a segment rollover boundary. */
+    private static final int SAMPLE_SEGMENTS = 2;
+
+    /** Dedicated WAL segment count for encrypted records before the checkpoint in the next segment. */
+    private static final int ENCRYPTED_SEGMENTS = 1;
 
     /** Result files of the old node. */
     @Rule public final TemporaryFolder tmp = new TemporaryFolder();
@@ -107,17 +109,17 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         stopAllGrids();
 
         Map<String, Map<String, String>> oldRecords = loadResult(file);
-        Map<String, Map<String, String>> curRecords = readSampleSegments(oldRecords.keySet());
+        Map<String, Map<String, String>> curRecords = readStandalone(SAMPLE_SEGMENTS, oldRecords.keySet());
 
         assertSameRecords("current version", oldRecords, curRecords);
     }
 
-    /** Records of an encrypted cache: read identically to the old node both with encryption keys and without them. */
+    /** Records of an encrypted cache: read identically to the old node both without encryption keys and with them. */
     @Test
     public void testOldEncryptedRecordsReadByCurrent() throws Exception {
         String file = tmp.newFile().getPath();
 
-        IgniteInClosure<IgniteConfiguration> encryptedCfg = cfg -> {
+        IgniteInClosure<IgniteConfiguration> encrypted = cfg -> {
             KeystoreEncryptionSpi encSpi = new KeystoreEncryptionSpi();
 
             encSpi.setKeyStorePath(AbstractEncryptionTest.KEYSTORE_PATH);
@@ -128,29 +130,31 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
             cfg.setEncryptionSpi(encSpi);
         };
 
-        startGrid(1, oldVer, encryptedCfg, node -> saveResult(file, () -> logEncryptedRecords((IgniteEx)node)));
+        startGrid(1, oldVer, encrypted, node -> saveResult(file, () -> logEncryptedRecords((IgniteEx)node)));
 
         stopAllGrids();
 
         EncryptedRecords oldRecords = loadResult(file);
+        Set<String> names = oldRecords.withKeys().keySet();
+
+        assertSameRecords("current version without keys",
+            oldRecords.withoutKeys(), readStandalone(ENCRYPTED_SEGMENTS, names));
 
         IgniteConfiguration cfg = getConfiguration(getTestIgniteInstanceName(0));
 
-        encryptedCfg.apply(cfg);
+        encrypted.apply(cfg);
 
         IgniteEx cur = startGrid(cfg);
 
         cur.cluster().state(ClusterState.ACTIVE);
 
-        Set<String> names = oldRecords.withKeys().keySet();
-
-        assertSameRecords("current version with keys", oldRecords.withKeys(), readEncryptedWithKeys(cur, names));
-        assertSameRecords("current version without keys", oldRecords.withoutKeys(), readEncryptedWithoutKeys(cur, names));
+        assertSameRecords("current version with keys",
+            oldRecords.withKeys(), readWithKeys(cur, ENCRYPTED_SEGMENTS, names));
     }
 
     /**
-     * Generates random sample records, writes them into dedicated WAL segments
-     * {@link #FIRST_SEGMENT}..{@link #SAMPLES_LAST_SEGMENT}, and reads them back from disk on {@code node}.
+     * Generates random sample records, writes them into {@link #SAMPLE_SEGMENTS} dedicated WAL segments, and reads
+     * them back from disk on {@code node}.
      *
      * @return Field values read by {@code node} from its WAL, by sample name in WAL order.
      */
@@ -161,14 +165,14 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         Map<String, WALRecord> samples = WalSampleRecordsFactory.samples(node, DEFAULT_CACHE_NAME);
 
-        logToDedicatedSegments(node, samples.values(), SAMPLES_LAST_SEGMENT);
+        logToDedicatedSegments(node, samples.values(), SAMPLE_SEGMENTS);
 
-        return readSampleSegments(node, samples.keySet());
+        return readStandalone(node, SAMPLE_SEGMENTS, samples.keySet());
     }
 
     /**
-     * Logs encrypted-cache records into dedicated WAL segment {@link #FIRST_SEGMENT}, checkpoints into the next
-     * segment, and reads segment {@link #FIRST_SEGMENT} back on {@code node} both with and without encryption keys.
+     * Logs encrypted-cache records into {@link #ENCRYPTED_SEGMENTS} dedicated WAL segment, checkpoints into the next
+     * segment, and reads the dedicated segment back on {@code node} both with and without encryption keys.
      */
     private static EncryptedRecords logEncryptedRecords(IgniteEx node) throws Exception {
         node.cluster().state(ClusterState.ACTIVE);
@@ -182,19 +186,22 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         List<DataEntry> mixedEntries = new ArrayList<>(WalSampleRecordsFactory.dataEntries(node, DEFAULT_CACHE_NAME));
         mixedEntries.addAll(WalSampleRecordsFactory.dataEntries(node, plainCache));
 
-        Map<String, WALRecord> records = new LinkedHashMap<>();
-        records.put("PART_META_UPDATE_STATE", new PartitionMetaStateRecord(CU.cacheId(DEFAULT_CACHE_NAME), 1, OWNING, 0));
-        records.put("ENCRYPTED_DATA_RECORD_V3", new DataRecord(mixedEntries, 1_000L));
+        Map<String, WALRecord> walRecords = new LinkedHashMap<>();
+        walRecords.put("PART_META_UPDATE_STATE",
+            new PartitionMetaStateRecord(CU.cacheId(DEFAULT_CACHE_NAME), 1, OWNING, 0));
+        walRecords.put("ENCRYPTED_DATA_RECORD_V3", new DataRecord(mixedEntries, 1_000L));
 
-        logToDedicatedSegments(node, records.values(), FIRST_SEGMENT);
+        logToDedicatedSegments(node, walRecords.values(), ENCRYPTED_SEGMENTS);
 
         // After a checkpoint in segment 2, these records are not replayed when the current node starts.
         node.context().cache().context().database().waitForCheckpoint("WAL compatibility test");
 
-        LinkedHashMap<String, Map<String, String>> withKeys = readEncryptedWithKeys(node, records.keySet());
-        LinkedHashMap<String, Map<String, String>> withoutKeys = readEncryptedWithoutKeys(node, records.keySet());
+        LinkedHashMap<String, Map<String, String>> withKeys =
+            readWithKeys(node, ENCRYPTED_SEGMENTS, walRecords.keySet());
+        LinkedHashMap<String, Map<String, String>> withoutKeys =
+            readStandalone(node, ENCRYPTED_SEGMENTS, walRecords.keySet());
 
-        for (String name : records.keySet()) {
+        for (String name : walRecords.keySet()) {
             assertFalse("Encrypted record is readable without keys [record=" + name + ']',
                 fieldsDiff(withKeys.get(name), withoutKeys.get(name)).isEmpty());
         }
@@ -202,13 +209,15 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         return new EncryptedRecords(withKeys, withoutKeys);
     }
 
-    /** Writes {@code records} into dedicated WAL segments {@link #FIRST_SEGMENT}..{@code expectedLastSeg}. */
+    /** Writes {@code walRecords} into {@code segments} dedicated WAL segments starting at {@link #FIRST_SEGMENT}. */
     private static void logToDedicatedSegments(
         IgniteEx node,
-        Collection<WALRecord> records,
-        long expectedLastSeg
+        Collection<WALRecord> walRecords,
+        int segments
     ) throws Exception {
-        assertFalse("No WAL records to log", records.isEmpty());
+        assertTrue("Unsupported dedicated segment count: " + segments, segments == 1 || segments == 2);
+        assertTrue("Not enough WAL records for " + segments + " dedicated segment(s): " + walRecords.size(),
+            walRecords.size() > segments);
 
         GridCacheSharedContext<?, ?> cctx = node.context().cache().context();
 
@@ -219,12 +228,12 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         try {
             int idx = 0;
-            int lastIdx = records.size() - 1;
-            int switchAt = records.size() / 2;
+            int lastIdx = walRecords.size() - 1;
+            int switchAt = segments == 2 ? walRecords.size() / 2 : -1;
 
-            for (WALRecord record : records) {
+            for (WALRecord rec : walRecords) {
                 // Dedicated segments isolate test records from startup noise in segment 0 and later checkpoints.
-                // When records span two segments, rolling over halfway exercises SWITCH_SEGMENT_RECORD and HEADER_RECORD.
+                // When segments == 2, rolling over halfway exercises SWITCH_SEGMENT_RECORD and HEADER_RECORD.
                 RolloverType rollover = RolloverType.NONE;
 
                 if (idx == 0)
@@ -232,7 +241,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
                 else if (idx == switchAt || idx == lastIdx)
                     rollover = RolloverType.CURRENT_SEGMENT;
 
-                WALPointer ptr = cctx.wal().log(record, rollover);
+                WALPointer ptr = cctx.wal().log(rec, rollover);
 
                 if (idx == 0)
                     firstPtr = ptr;
@@ -248,69 +257,61 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         cctx.wal().flush(lastPtr, true);
 
         assertEquals("Unexpected start segment", FIRST_SEGMENT, firstPtr.index());
-        assertEquals("Unexpected end segment", expectedLastSeg, lastPtr.index());
+        assertEquals("Unexpected end segment", FIRST_SEGMENT + segments - 1, lastPtr.index());
     }
 
-    /** @return Sample records read offline from {@link #FIRST_SEGMENT}..{@link #SAMPLES_LAST_SEGMENT} on current version. */
-    private LinkedHashMap<String, Map<String, String>> readSampleSegments(Collection<String> sampleNames) throws Exception {
-        return readSegments("current version", nodeFileTree(CONSISTENT_ID), null, SAMPLES_LAST_SEGMENT, sampleNames, log);
+    /** @return {@code segments} dedicated WAL segments read offline without a running node or keys. */
+    private LinkedHashMap<String, Map<String, String>> readStandalone(
+        int segments,
+        Collection<String> recordNames
+    ) throws Exception {
+        return readSegments("current version", nodeFileTree(CONSISTENT_ID), null, segments, recordNames, log);
     }
 
-    /** @return Sample records read standalone from {@link #FIRST_SEGMENT}..{@link #SAMPLES_LAST_SEGMENT} on {@code node}. */
-    private static LinkedHashMap<String, Map<String, String>> readSampleSegments(
+    /** @return {@code segments} dedicated WAL segments read standalone without {@code node}'s context or keys. */
+    private static LinkedHashMap<String, Map<String, String>> readStandalone(
         IgniteEx node,
-        Collection<String> sampleNames
+        int segments,
+        Collection<String> recordNames
     ) throws Exception {
         return readSegments(
             "node " + node.version(),
             node.context().pdsFolderResolver().fileTree(),
             null,
-            SAMPLES_LAST_SEGMENT,
-            sampleNames,
+            segments,
+            recordNames,
             node.log()
         );
     }
 
-    /** @return Encrypted segment {@link #FIRST_SEGMENT} read with {@code node}'s encryption keys. */
-    private static LinkedHashMap<String, Map<String, String>> readEncryptedWithKeys(
+    /** @return {@code segments} dedicated WAL segments read with {@code node}'s encryption keys. */
+    private static LinkedHashMap<String, Map<String, String>> readWithKeys(
         IgniteEx node,
+        int segments,
         Collection<String> recordNames
     ) throws Exception {
         return readSegments(
             "node " + node.version() + " with keys",
             node.context().pdsFolderResolver().fileTree(),
             node.context().cache().context(),
-            FIRST_SEGMENT,
+            segments,
             recordNames,
             node.log()
         );
     }
 
-    /** @return Encrypted segment {@link #FIRST_SEGMENT} read without encryption keys. */
-    private static LinkedHashMap<String, Map<String, String>> readEncryptedWithoutKeys(
-        IgniteEx node,
-        Collection<String> recordNames
-    ) throws Exception {
-        return readSegments(
-            "node " + node.version() + " without keys",
-            node.context().pdsFolderResolver().fileTree(),
-            null,
-            FIRST_SEGMENT,
-            recordNames,
-            node.log()
-        );
-    }
-
-    /** Reads WAL segments {@link #FIRST_SEGMENT}..{@code lastSeg} from disk and extracts fields of every record. */
+    /** Reads {@code segments} dedicated WAL segments from disk and extracts fields of every record. */
     private static LinkedHashMap<String, Map<String, String>> readSegments(
         String reader,
         NodeFileTree ft,
         @Nullable GridCacheSharedContext<?, ?> cctx,
-        long lastSeg,
+        int segments,
         Collection<String> recordNames,
         IgniteLogger log
     ) throws Exception {
         assertFalse("No expected WAL records to read", recordNames.isEmpty());
+
+        long lastSeg = FIRST_SEGMENT + segments - 1;
 
         IteratorParametersBuilder params = new IteratorParametersBuilder()
             .log(log)
@@ -347,7 +348,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         int idx = 0;
 
         for (String name : recordNames)
-            res.put(name, recordFields(walRecords.get(idx++)));
+            res.put(name, WalSampleRecordsFactory.fields(walRecords.get(idx++)));
 
         return res;
     }
@@ -407,7 +408,10 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
             fail("Fields of WAL records read by " + reader + " differ from old node:\n" + String.join("\n", diffs));
     }
 
-    /** @return Expected fields that are absent from the actual ones or have another value there. */
+    /**
+     * @return Expected fields that are absent from {@code actual} or have another value there; newer Ignite versions
+     *      may add fields to existing record classes, so extra fields in {@code actual} are allowed.
+     */
     private static List<String> fieldsDiff(Map<String, String> expected, Map<String, String> actual) {
         List<String> diff = new ArrayList<>();
 

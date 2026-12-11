@@ -74,9 +74,6 @@ import org.jetbrains.annotations.Nullable;
 
 /** Generates sample WAL records with random field values by field type, and lists the field values of a record. */
 public class WalSampleRecordsFactory {
-    /** Key of the record type among the field values. */
-    static final String TYPE = "type()";
-
     /**
      * Types of the record classes that no node writes: the constructors of the three B+tree records throw,
      * {@code ENCRYPTED_RECORD} is created only by the reader when encryption keys are absent, and
@@ -86,11 +83,11 @@ public class WalSampleRecordsFactory {
         "BTREE_FORWARD_PAGE_SPLIT", "BTREE_PAGE_INNER_REPLACE", "BTREE_PAGE_MERGE", "ENCRYPTED_RECORD", "MASTER_KEY_CHANGE_RECORD");
 
     /**
-     * Constructor-only enums that records store in the WAL by ordinal, mapped from {@link #recordEnumKey}
-     * ({@code RecordSimpleName:EnumClassName}) to the decoded field name in {@link #recordFields(WALRecord)}.
+     * Constructor-only enums that records store in the WAL by ordinal, mapped by record class and enum class to the
+     * decoded field name in {@link #fields(WALRecord)}.
      */
-    static final Map<String, String> CONSTRUCTOR_ENUM_FIELDS = Map.of(
-        recordEnumKey(PartitionMetaStateRecord.class, GridDhtPartitionState.class), "partitionState()");
+    static final Map<Class<?>, Map<Class<?>, String>> CONSTRUCTOR_ENUM_FIELDS = Map.of(
+        PartitionMetaStateRecord.class, Map.of(GridDhtPartitionState.class, "partitionState()"));
 
     /** Ignite package. */
     static final String IGNITE_PKG = "org.apache.ignite.";
@@ -131,11 +128,6 @@ public class WalSampleRecordsFactory {
      */
     static Map<String, WALRecord> samples(IgniteEx node, String cacheName) throws Exception {
         return new WalSampleRecordsFactory(node, cacheName).createSamples();
-    }
-
-    /** @return Key identifying {@code enumCls} on {@code recCls} ({@code RecordSimpleName:EnumClassName}). */
-    static String recordEnumKey(Class<?> recCls, Class<?> enumCls) {
-        return recCls.getSimpleName() + ':' + enumCls.getName();
     }
 
     /** @return Sample key for {@code constant} stored under {@code fieldName} of {@code recCls}. */
@@ -180,14 +172,14 @@ public class WalSampleRecordsFactory {
         return (WALRecord)fill(GridUnsafe.allocateInstance(cls));
     }
 
-    /** @return Field values of {@code rec} by field path. */
-    static Map<String, String> recordFields(WALRecord rec) throws Exception {
+    /** @return Field values of the record by field path. */
+    static Map<String, String> fields(WALRecord rec) throws Exception {
         Map<String, String> res = new TreeMap<>();
 
-        res.put(TYPE, String.valueOf(rec.type()));
+        res.put("type()", String.valueOf(rec.type()));
 
         if (rec instanceof PartitionMetaStateRecord partRec) {
-            res.put(CONSTRUCTOR_ENUM_FIELDS.get(recordEnumKey(PartitionMetaStateRecord.class, GridDhtPartitionState.class)),
+            res.put(CONSTRUCTOR_ENUM_FIELDS.get(PartitionMetaStateRecord.class).get(GridDhtPartitionState.class),
                 String.valueOf(GridDhtPartitionState.fromOrdinal(partRec.state())));
         }
 
@@ -431,6 +423,11 @@ public class WalSampleRecordsFactory {
             }
         }
 
+        Map<Class<?>, String> ctorEnums = CONSTRUCTOR_ENUM_FIELDS.get(cls);
+
+        if (ctorEnums == null)
+            return;
+
         List<Constructor<?>> ctors = Arrays.stream(cls.getDeclaredConstructors())
             .sorted(Comparator.<Constructor<?>>comparingInt(Constructor::getParameterCount).reversed())
             .toList();
@@ -440,9 +437,7 @@ public class WalSampleRecordsFactory {
             Type[] genTypes = ctor.getGenericParameterTypes();
 
             for (int p = 0; p < rawTypes.length; p++) {
-                String fieldName = rawTypes[p].isEnum()
-                    ? CONSTRUCTOR_ENUM_FIELDS.get(recordEnumKey(cls, rawTypes[p]))
-                    : null;
+                String fieldName = ctorEnums.get(rawTypes[p]);
 
                 if (fieldName == null)
                     continue;

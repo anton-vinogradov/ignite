@@ -45,7 +45,6 @@ import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactor
 import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.IGNITE_PKG;
 import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.NOT_WRITTEN;
 import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.enumSampleName;
-import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.recordEnumKey;
 
 /**
  * Checks that {@link WalRecordSerializationCompatibilityTest} covers every WAL record type and every constant of all
@@ -65,14 +64,8 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
     private static final Set<RecordType> ENCRYPTED = EnumSet.of(RecordType.ENCRYPTED_RECORD_V2, RecordType.ENCRYPTED_DATA_RECORD_V3);
 
     /** Cache operations that {@link DataEntry} forbids in the WAL. */
-    private static final Set<GridCacheOperation> NOT_WRITTEN_OPS = EnumSet.of(
+    private static final EnumSet<GridCacheOperation> NOT_WRITTEN_OPS = EnumSet.of(
         GridCacheOperation.TRANSFORM, GridCacheOperation.RELOAD, GridCacheOperation.NOOP);
-
-    /**
-     * Record enums used only for in-memory calculation and not stored in the WAL,
-     * in {@link WalSampleRecordsFactory#recordEnumKey} format ({@code RecordSimpleName:EnumClassName}).
-     */
-    private static final Set<String> NOT_WRITTEN_ENUMS = Set.of();
 
     /** {@inheritDoc} */
     @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
@@ -101,16 +94,15 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
 
     /**
      * Each record type is logged and read back, is written by the WAL manager at a segment boundary, or is listed here.
-     * Each WAL-stored enum reachable from covered record classes has a sample per constant verified at its exact field,
-     * and any enum not stored in the WAL is explicitly listed in {@link #NOT_WRITTEN_ENUMS}.
+     * Each enum reachable from covered record classes has a sample per constant verified at its exact field.
      */
     @Test
     public void testAllRecordTypesAreCovered() throws Exception {
-        Map<String, Map<String, String>> loggedSamples = logSampleRecords(startGrid(0));
+        Map<String, Map<String, String>> logged = logSampleRecords(startGrid(0));
 
         for (RecordType type : RecordType.values()) {
             boolean covered = type == RecordType.HEADER_RECORD || type == RecordType.SWITCH_SEGMENT_RECORD
-                || loggedSamples.containsKey(type.name());
+                || logged.containsKey(type.name());
 
             assertFalse("Covered WAL record type is also listed as excluded [type=" + type + ']',
                 covered && (NOT_WRITTEN.contains(type.name()) || NO_CLASS.contains(type) || ENCRYPTED.contains(type)));
@@ -119,11 +111,9 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
                 covered || NOT_WRITTEN.contains(type.name()) || NO_CLASS.contains(type) || ENCRYPTED.contains(type));
         }
 
-        Set<String> expectedOps = EnumSet.complementOf(EnumSet.copyOf(NOT_WRITTEN_OPS)).stream()
+        Set<String> expectedOps = EnumSet.complementOf(NOT_WRITTEN_OPS).stream()
             .map(Enum::name)
             .collect(Collectors.toSet());
-
-        Set<String> seenNotWrittenEnums = new HashSet<>();
 
         for (Map.Entry<RecordType, Class<?>> e : WalSampleRecordsFactory.recordClasses().entrySet()) {
             RecordType type = e.getKey();
@@ -140,7 +130,7 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
 
                 directFieldEnums.add(fld.getType());
 
-                assertEnumFieldCovered(loggedSamples, recCls, fld.getType(), fld.getName());
+                assertEnumFieldCovered(logged, recCls, fld.getType(), fld.getName());
             }
 
             for (Class<? extends Enum<?>> enumCls : recordEnums(recCls)) {
@@ -148,7 +138,7 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
                     continue;
 
                 if (DataRecord.class.isAssignableFrom(recCls) && enumCls == GridCacheOperation.class) {
-                    Set<String> actualOps = loggedSamples.get(type.name()).entrySet().stream()
+                    Set<String> actualOps = logged.get(type.name()).entrySet().stream()
                         .filter(fld -> fld.getKey().endsWith(".op"))
                         .map(Map.Entry::getValue)
                         .collect(Collectors.toSet());
@@ -159,43 +149,32 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
                     continue;
                 }
 
-                String key = recordEnumKey(recCls, enumCls);
-                String fieldName = CONSTRUCTOR_ENUM_FIELDS.get(key);
-
-                assertFalse("Enum is listed in both CONSTRUCTOR_ENUM_FIELDS and NOT_WRITTEN_ENUMS [key=" +
-                    key + ']', fieldName != null && NOT_WRITTEN_ENUMS.contains(key));
-
-                if (NOT_WRITTEN_ENUMS.contains(key)) {
-                    seenNotWrittenEnums.add(key);
-
-                    continue;
-                }
+                String fieldName = CONSTRUCTOR_ENUM_FIELDS.getOrDefault(recCls, Map.of()).get(enumCls);
 
                 assertNotNull("Uncovered enum on WAL record: map its decoded field in CONSTRUCTOR_ENUM_FIELDS, " +
-                    "or list it in NOT_WRITTEN_ENUMS if it is not stored in the WAL [key=" + key + ']', fieldName);
+                    "or exclude it in this test if it is not stored in the WAL [record=" + recCls.getSimpleName() +
+                    ", enum=" + enumCls.getName() + ']', fieldName);
 
-                assertEnumFieldCovered(loggedSamples, recCls, enumCls, fieldName);
+                assertEnumFieldCovered(logged, recCls, enumCls, fieldName);
             }
         }
-
-        assertEquals("Stale or unknown entries in NOT_WRITTEN_ENUMS", NOT_WRITTEN_ENUMS, seenNotWrittenEnums);
     }
 
     /** Verifies that every constant of {@code enumCls} has a sample whose {@code fieldName} equals the constant name. */
     private static void assertEnumFieldCovered(
-        Map<String, Map<String, String>> loggedSamples,
+        Map<String, Map<String, String>> logged,
         Class<?> recCls,
         Class<?> enumCls,
         String fieldName
     ) {
         for (Object raw : enumCls.getEnumConstants()) {
             Enum<?> constant = (Enum<?>)raw;
-            Map<String, String> sampleFields = loggedSamples.get(enumSampleName(recCls, fieldName, constant));
+            Map<String, String> sample = logged.get(enumSampleName(recCls, fieldName, constant));
 
             assertNotNull("No sample for enum constant [record=" + recCls.getSimpleName() +
-                ", field=" + fieldName + ", constant=" + constant + ']', sampleFields);
+                ", field=" + fieldName + ", constant=" + constant + ']', sample);
             assertEquals("Unexpected enum value at field [record=" + recCls.getSimpleName() +
-                ", field=" + fieldName + ", constant=" + constant + ']', constant.name(), sampleFields.get(fieldName));
+                ", field=" + fieldName + ", constant=" + constant + ']', constant.name(), sample.get(fieldName));
         }
     }
 
