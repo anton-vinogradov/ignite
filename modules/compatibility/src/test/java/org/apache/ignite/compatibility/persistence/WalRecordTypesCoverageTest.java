@@ -102,11 +102,11 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
      */
     @Test
     public void testAllRecordTypesAreCovered() throws Exception {
-        Map<String, Map<String, String>> logged = writeAndReadSamples();
+        Map<String, Map<String, String>> readSamples = writeAndReadSamples();
 
         for (RecordType type : RecordType.values()) {
             boolean covered = type == RecordType.HEADER_RECORD || type == RecordType.SWITCH_SEGMENT_RECORD
-                || logged.containsKey(type.name());
+                || readSamples.containsKey(type.name());
 
             assertFalse("Covered WAL record type is also listed as excluded [type=" + type + ']',
                 covered && (NOT_WRITTEN.contains(type.name()) || NO_CLASS.contains(type) || ENCRYPTED.contains(type)));
@@ -119,7 +119,7 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
     /** Each enum reachable from covered record classes has a sample per constant verified at its exact field. */
     @Test
     public void testAllRecordEnumsAreCovered() throws Exception {
-        Map<String, Map<String, String>> logged = writeAndReadSamples();
+        Map<String, Map<String, String>> readSamples = writeAndReadSamples();
 
         Set<String> expectedOps = EnumSet.complementOf(NOT_WRITTEN_OPS).stream()
             .map(Enum::name)
@@ -140,7 +140,7 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
 
                 directFieldEnums.add(fld.getType());
 
-                assertEnumFieldCovered(logged, recCls, fld.getType(), fld.getName());
+                assertEnumFieldCovered(readSamples, recCls, fld.getType(), fld.getName());
             }
 
             for (Class<? extends Enum<?>> enumCls : recordEnums(recCls)) {
@@ -148,7 +148,7 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
                     continue;
 
                 if (DataRecord.class.isAssignableFrom(recCls) && enumCls == GridCacheOperation.class) {
-                    Set<String> actualOps = logged.get(type.name()).entrySet().stream()
+                    Set<String> actualOps = readSamples.get(type.name()).entrySet().stream()
                         .filter(fld -> fld.getKey().endsWith(".op"))
                         .map(Map.Entry::getValue)
                         .collect(Collectors.toSet());
@@ -165,7 +165,7 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
                     "or exclude it in this test if it is not stored in the WAL [record=" + recCls.getSimpleName() +
                     ", enum=" + enumCls.getName() + ']', fieldName);
 
-                assertEnumFieldCovered(logged, recCls, enumCls, fieldName);
+                assertEnumFieldCovered(readSamples, recCls, enumCls, fieldName);
             }
         }
     }
@@ -174,29 +174,29 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
     private Map<String, Map<String, String>> writeAndReadSamples() throws Exception {
         IgniteEx node = startGrid(0);
 
-        List<String> names = writeSampleRecords(node, SAMPLE_SEGMENTS);
+        List<String> sampleNames = writeSampleRecords(node, SAMPLE_SEGMENTS);
         List<Map<String, String>> records = readStandalone(node, SAMPLE_SEGMENTS);
 
-        assertEquals("Unexpected sample record count read from WAL", names.size(), records.size());
+        assertEquals("Unexpected sample record count read from WAL", sampleNames.size(), records.size());
 
-        Map<String, Map<String, String>> logged = new HashMap<>();
+        Map<String, Map<String, String>> readSamples = new HashMap<>();
 
-        for (int i = 0; i < names.size(); i++)
-            logged.put(names.get(i), records.get(i));
+        for (int i = 0; i < sampleNames.size(); i++)
+            readSamples.put(sampleNames.get(i), records.get(i));
 
-        return logged;
+        return readSamples;
     }
 
     /** Verifies that every constant of {@code enumCls} has a sample whose {@code fieldName} equals the constant name. */
     private static void assertEnumFieldCovered(
-        Map<String, Map<String, String>> logged,
+        Map<String, Map<String, String>> readSamples,
         Class<?> recCls,
         Class<?> enumCls,
         String fieldName
     ) {
         for (Object raw : enumCls.getEnumConstants()) {
             Enum<?> constant = (Enum<?>)raw;
-            Map<String, String> sample = logged.get(enumSampleName(recCls, fieldName, constant));
+            Map<String, String> sample = readSamples.get(enumSampleName(recCls, fieldName, constant));
 
             assertNotNull("No sample for enum constant [record=" + recCls.getSimpleName() +
                 ", field=" + fieldName + ", constant=" + constant + ']', sample);

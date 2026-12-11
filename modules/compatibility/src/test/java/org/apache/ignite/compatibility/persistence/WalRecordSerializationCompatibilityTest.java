@@ -101,11 +101,11 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     @Test
     public void testOldRecordsReadByCurrent() throws Exception {
         List<Map<String, String>> readByOld = runOnOldNode(cfg -> persistent(cfg), oldNode -> {
-            List<String> writtenSamples = writeSampleRecords(oldNode, SAMPLE_SEGMENTS);
+            List<String> sampleNames = writeSampleRecords(oldNode, SAMPLE_SEGMENTS);
             List<Map<String, String>> read = readStandalone(oldNode, SAMPLE_SEGMENTS);
 
             assertEquals("Old node read back a different number of records than it wrote",
-                writtenSamples.size(), read.size());
+                sampleNames.size(), read.size());
 
             return read;
         });
@@ -115,14 +115,14 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         assertSameRecords("current version", readByOld, readByCur);
     }
 
-    /** Records of an encrypted cache: read identically to the old node both without encryption keys and with them. */
+    /**
+     * Encrypted-cache records written on the old node, then read offline without encryption keys identically to the
+     * old node.
+     */
     @Test
-    public void testOldEncryptedRecordsReadByCurrent() throws Exception {
-        EncryptedRecords readByOld = runOnOldNode(cfg -> persistentEncrypted(cfg), oldNode -> {
+    public void testOldEncryptedRecordsReadWithoutKeys() throws Exception {
+        List<Map<String, String>> readByOld = runOnOldNode(cfg -> persistentEncrypted(cfg), oldNode -> {
             int written = writeEncryptedRecords(oldNode, ENCRYPTED_SEGMENTS);
-
-            // Checkpoint in the next segment so current-node startup does not replay synthetic WAL records.
-            checkpoint(oldNode);
 
             List<Map<String, String>> withKeys = readWithKeys(oldNode, ENCRYPTED_SEGMENTS);
             List<Map<String, String>> withoutKeys = readStandalone(oldNode, ENCRYPTED_SEGMENTS);
@@ -130,18 +130,38 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
             assertEquals("Old node read back a different number of records than it wrote", written, withKeys.size());
             assertRecordsDifferWithoutKeys(withKeys, withoutKeys);
 
-            return new EncryptedRecords(withKeys, withoutKeys);
+            return withoutKeys;
         });
 
-        List<Map<String, String>> readByCurWithoutKeys = readStandalone(ENCRYPTED_SEGMENTS);
+        List<Map<String, String>> readByCur = readStandalone(ENCRYPTED_SEGMENTS);
 
-        assertSameRecords("current version without keys", readByOld.withoutKeys(), readByCurWithoutKeys);
+        assertSameRecords("current version without keys", readByOld, readByCur);
+    }
+
+    /**
+     * Encrypted-cache records written on the old node, then decrypted and read with encryption keys on a started
+     * current-version node identically to the old node.
+     */
+    @Test
+    public void testOldEncryptedRecordsReadWithKeys() throws Exception {
+        List<Map<String, String>> readByOld = runOnOldNode(cfg -> persistentEncrypted(cfg), oldNode -> {
+            int written = writeEncryptedRecords(oldNode, ENCRYPTED_SEGMENTS);
+
+            // Checkpoint in the next segment so current-node startup does not replay synthetic WAL records.
+            checkpoint(oldNode);
+
+            List<Map<String, String>> read = readWithKeys(oldNode, ENCRYPTED_SEGMENTS);
+
+            assertEquals("Old node read back a different number of records than it wrote", written, read.size());
+
+            return read;
+        });
 
         IgniteEx curNode = startCurrentEncryptedNode();
 
-        List<Map<String, String>> readByCurWithKeys = readWithKeys(curNode, ENCRYPTED_SEGMENTS);
+        List<Map<String, String>> readByCur = readWithKeys(curNode, ENCRYPTED_SEGMENTS);
 
-        assertSameRecords("current version with keys", readByOld.withKeys(), readByCurWithKeys);
+        assertSameRecords("current version with keys", readByOld, readByCur);
     }
 
     /**
@@ -453,10 +473,4 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         return node;
     }
-
-    /** Field maps read from the encrypted WAL segment on the old node with and without encryption keys. */
-    private record EncryptedRecords(
-        List<Map<String, String>> withKeys,
-        List<Map<String, String>> withoutKeys
-    ) implements Serializable {}
 }
