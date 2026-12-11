@@ -87,7 +87,7 @@ public class WalSampleRecordsFactory {
         "BTREE_FORWARD_PAGE_SPLIT", "BTREE_PAGE_INNER_REPLACE", "BTREE_PAGE_MERGE", "ENCRYPTED_RECORD", "MASTER_KEY_CHANGE_RECORD");
 
     /** Ignite package. */
-    private static final String IGNITE_PKG = "org.apache.ignite.";
+    static final String IGNITE_PKG = "org.apache.ignite.";
 
     /** IO of B+tree rows. */
     private static final BPlusIO<?> ROW_IO = DataInnerIO.VERSIONS.forVersion(1);
@@ -162,7 +162,7 @@ public class WalSampleRecordsFactory {
     }
 
     /** @return Record classes that a node writes, by type. */
-    private static Map<RecordType, Class<?>> recordClasses() throws Exception {
+    static Map<RecordType, Class<?>> recordClasses() throws Exception {
         Map<RecordType, Class<?>> res = new EnumMap<>(RecordType.class);
 
         for (String clsName : classNames()) {
@@ -222,15 +222,15 @@ public class WalSampleRecordsFactory {
     }
 
     /** @return Non-shadowed instance fields, except the ones of {@link WALRecord} itself or network {@code AbstractMessage}. */
-    private static List<Field> instanceFields(Object obj) {
+    static List<Field> instanceFields(Class<?> cls) {
         List<Field> res = new ArrayList<>();
         Set<String> names = new HashSet<>();
 
         // AbstractMessage is matched by name: 2.18.0 has no such class. Its only field is not stored in the WAL.
-        for (Class<?> cls = obj.getClass();
-             cls != WALRecord.class && cls != Object.class && !"AbstractMessage".equals(cls.getSimpleName());
-             cls = cls.getSuperclass()) {
-            for (Field fld : cls.getDeclaredFields()) {
+        for (Class<?> cur = cls;
+             cur != null && cur != WALRecord.class && cur != Object.class && !"AbstractMessage".equals(cur.getSimpleName());
+             cur = cur.getSuperclass()) {
+            for (Field fld : cur.getDeclaredFields()) {
                 if (!Modifier.isStatic(fld.getModifiers()) && names.add(fld.getName())) {
                     fld.setAccessible(true);
 
@@ -244,7 +244,7 @@ public class WalSampleRecordsFactory {
 
     /** @return The object with every field set to a random value matching its type. */
     private Object fill(Object obj) throws Exception {
-        for (Field fld : instanceFields(obj)) {
+        for (Field fld : instanceFields(obj.getClass())) {
             Object val = obj instanceof DataRecord && fld.getType() == Object.class ? entries : value(fld.getGenericType());
 
             fld.set(obj, val);
@@ -394,7 +394,7 @@ public class WalSampleRecordsFactory {
             if (!obj.getClass().getName().startsWith(IGNITE_PKG))
                 throw new IgniteException("No rule to tell the value of a field [field=" + path + ", type=" + obj.getClass() + ']');
 
-            for (Field fld : instanceFields(obj)) {
+            for (Field fld : instanceFields(obj.getClass())) {
                 Object val = obj instanceof DataRecord rec && fld.getType() == Object.class ? rec.writeEntries() : fld.get(obj);
 
                 addFields(val, path.isEmpty() ? fld.getName() : path + '.' + fld.getName(), res);
@@ -424,7 +424,7 @@ public class WalSampleRecordsFactory {
 
     /** Adds a sample record per constant for any enum accepted by {@code cls} fields or constructors. */
     private void addEnumSamples(Class<?> cls, Map<String, WALRecord> res) throws Exception {
-        for (Field fld : instanceFields(GridUnsafe.allocateInstance(cls))) {
+        for (Field fld : instanceFields(cls)) {
             if (!fld.getType().isEnum())
                 continue;
 

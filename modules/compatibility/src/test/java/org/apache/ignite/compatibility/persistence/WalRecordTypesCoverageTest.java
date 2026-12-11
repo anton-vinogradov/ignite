@@ -17,27 +17,35 @@
 
 package org.apache.ignite.compatibility.persistence;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
+import java.lang.reflect.WildcardType;
 import java.util.EnumSet;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import org.apache.ignite.configuration.IgniteConfiguration;
-import org.apache.ignite.internal.pagemem.wal.record.ExchangeRecord;
-import org.apache.ignite.internal.pagemem.wal.record.TxRecord;
-import org.apache.ignite.internal.pagemem.wal.record.WALRecord;
+import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
+import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
-import org.apache.ignite.internal.pagemem.wal.record.delta.PartitionMetaStateRecord;
-import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState;
+import org.apache.ignite.internal.processors.cache.CacheObject;
+import org.apache.ignite.internal.processors.cache.CacheObjectValueContext;
+import org.apache.ignite.internal.processors.cache.GridCacheOperation;
+import org.apache.ignite.internal.processors.cache.persistence.tree.io.PageIO;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
-import org.apache.ignite.transactions.TransactionState;
 import org.junit.Test;
 
 import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.logSampleRecords;
 import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.persistent;
+import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.IGNITE_PKG;
 import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.NOT_WRITTEN;
 
 /**
- * Checks that {@link WalRecordSerializationCompatibilityTest} covers each WAL record type and each constant of the enums
- * listed here that records store by ordinal.
+ * Checks that {@link WalRecordSerializationCompatibilityTest} covers every WAL record type and every constant of all
+ * enums reachable from WAL record fields or constructors.
  */
 public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
     /** Types without a record class: no node writes them. */
@@ -52,14 +60,9 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
     /** Types written only for an encrypted cache: covered by the encryption test. */
     private static final Set<RecordType> ENCRYPTED = EnumSet.of(RecordType.ENCRYPTED_RECORD_V2, RecordType.ENCRYPTED_DATA_RECORD_V3);
 
-    /**
-     * Enums that records store by ordinal, by the record class that must have a sample for each constant.
-     * {@code GridCacheOperation} is not here: a data entry accepts only four of its constants, and the sample entries list them.
-     */
-    private static final Map<Class<? extends WALRecord>, Class<? extends Enum<?>>> ORDINAL_ENUMS = Map.of(
-        TxRecord.class, TransactionState.class,
-        ExchangeRecord.class, ExchangeRecord.Type.class,
-        PartitionMetaStateRecord.class, GridDhtPartitionState.class);
+    /** Cache operations that {@link DataEntry} forbids in the WAL. */
+    private static final Set<GridCacheOperation> NOT_WRITTEN_OPS = EnumSet.of(
+        GridCacheOperation.TRANSFORM, GridCacheOperation.RELOAD, GridCacheOperation.NOOP);
 
     /** {@inheritDoc} */
     @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
@@ -88,7 +91,7 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
 
     /**
      * Each record type is logged and read back, is written by the WAL manager at a segment boundary, or is listed here.
-     * Each constant of an enum from {@code ORDINAL_ENUMS} has a sample of its own that carries the constant by name.
+     * Each constant of every enum reachable from covered record classes has a sample that carries the constant by name.
      */
     @Test
     public void testAllRecordTypesAreCovered() throws Exception {
@@ -105,13 +108,94 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
                 covered || NOT_WRITTEN.contains(type.name()) || NO_CLASS.contains(type) || ENCRYPTED.contains(type));
         }
 
-        ORDINAL_ENUMS.forEach((recCls, enumCls) -> {
-            for (Enum<?> constant : enumCls.getEnumConstants()) {
-                Map<String, String> sample = logged.get(recCls.getSimpleName() + '.' + constant.name());
+        for (Map.Entry<RecordType, Class<?>> e : WalSampleRecordsFactory.recordClasses().entrySet()) {
+            RecordType type = e.getKey();
+            Class<?> recCls = e.getValue();
 
-                assertTrue("No sample names the enum constant [record=" + recCls.getSimpleName() + ", constant=" + constant + ']',
-                    sample != null && sample.containsValue(constant.name()));
+            if (type == RecordType.HEADER_RECORD || type == RecordType.SWITCH_SEGMENT_RECORD)
+                continue;
+
+            for (Class<? extends Enum<?>> enumCls : recordEnums(recCls)) {
+                for (Enum<?> constant : enumCls.getEnumConstants()) {
+                    if (DataRecord.class.isAssignableFrom(recCls) && enumCls == GridCacheOperation.class) {
+                        Map<String, String> sample = logged.get(type.name());
+                        boolean hasOp = sample != null && sample.containsValue(constant.name());
+
+                        assertEquals("Unexpected WAL coverage of GridCacheOperation [record=" +
+                            recCls.getSimpleName() + ", op=" + constant + ']',
+                            !NOT_WRITTEN_OPS.contains(constant), hasOp);
+                    }
+                    else {
+                        Map<String, String> sample = logged.get(recCls.getSimpleName() + '.' + constant.name());
+
+                        assertTrue("No sample names the enum constant [record=" + recCls.getSimpleName() +
+                            ", enum=" + enumCls.getSimpleName() + ", constant=" + constant + ']',
+                            sample != null && sample.containsValue(constant.name()));
+                    }
+                }
             }
-        });
+        }
+    }
+
+    /** @return All enum types reachable from {@code recCls} fields or constructors. */
+    private static Set<Class<? extends Enum<?>>> recordEnums(Class<?> recCls) {
+        Set<Class<? extends Enum<?>>> enums = new LinkedHashSet<>();
+        Set<Class<?>> visited = new HashSet<>();
+
+        collectEnums(recCls, visited, enums);
+
+        for (Constructor<?> ctor : recCls.getDeclaredConstructors()) {
+            for (Type paramType : ctor.getGenericParameterTypes())
+                collectEnums(paramType, visited, enums);
+        }
+
+        return enums;
+    }
+
+    /** Collects enum types reachable from {@code type} across Ignite data classes, arrays, and generic parameters. */
+    private static void collectEnums(
+        Type type,
+        Set<Class<?>> visited,
+        Set<Class<? extends Enum<?>>> enums
+    ) {
+        if (type instanceof WildcardType wcType) {
+            for (Type bound : wcType.getUpperBounds())
+                collectEnums(bound, visited, enums);
+
+            return;
+        }
+
+        if (type instanceof ParameterizedType paramType) {
+            for (Type arg : paramType.getActualTypeArguments())
+                collectEnums(arg, visited, enums);
+
+            type = paramType.getRawType();
+        }
+
+        if (!(type instanceof Class<?> cls))
+            return;
+
+        if (cls.isArray()) {
+            collectEnums(cls.getComponentType(), visited, enums);
+
+            return;
+        }
+
+        if (cls.isEnum()) {
+            enums.add((Class<? extends Enum<?>>)cls);
+
+            return;
+        }
+
+        if (!cls.getName().startsWith(IGNITE_PKG)
+            || cls.isInterface()
+            || CacheObject.class.isAssignableFrom(cls)
+            || PageIO.class.isAssignableFrom(cls)
+            || CacheObjectValueContext.class.isAssignableFrom(cls)
+            || !visited.add(cls))
+            return;
+
+        for (Field fld : WalSampleRecordsFactory.instanceFields(cls))
+            collectEnums(fld.getGenericType(), visited, enums);
     }
 }
