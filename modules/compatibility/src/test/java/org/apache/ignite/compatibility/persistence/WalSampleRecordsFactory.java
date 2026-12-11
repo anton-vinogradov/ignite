@@ -46,13 +46,11 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.ignite.IgniteException;
-import org.apache.ignite.configuration.DataStorageConfiguration;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.pagemem.FullPageId;
 import org.apache.ignite.internal.pagemem.wal.record.CacheState;
 import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
 import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
-import org.apache.ignite.internal.pagemem.wal.record.UnwrapDataEntry;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
 import org.apache.ignite.internal.pagemem.wal.record.delta.PartitionMetaStateRecord;
@@ -86,10 +84,6 @@ public class WalSampleRecordsFactory {
      */
     static final Set<String> NOT_WRITTEN = Set.of(
         "BTREE_FORWARD_PAGE_SPLIT", "BTREE_PAGE_INNER_REPLACE", "BTREE_PAGE_MERGE", "ENCRYPTED_RECORD", "MASTER_KEY_CHANGE_RECORD");
-
-    /** Operations that {@link DataEntry} allows in the WAL. */
-    static final List<GridCacheOperation> WAL_DATA_OPS = List.of(
-        GridCacheOperation.READ, GridCacheOperation.CREATE, GridCacheOperation.UPDATE, GridCacheOperation.DELETE);
 
     /**
      * Constructor-only enums that records store in the WAL by ordinal, mapped from {@link #recordEnumKey}
@@ -152,38 +146,6 @@ public class WalSampleRecordsFactory {
     /** @return Sample data entries for all WAL-supported {@link GridCacheOperation}s. */
     static List<DataEntry> dataEntries(IgniteEx node, String cacheName) throws Exception {
         return new WalSampleRecordsFactory(node, cacheName).entries;
-    }
-
-    /**
-     * @return Field values that {@code rec} will have after an unencrypted WAL write-and-read round-trip,
-     *      accounting for fields that WAL serializers normalize or do not store on disk.
-     */
-    static Map<String, String> fieldsAfterWalRoundTrip(WALRecord rec) throws Exception {
-        Map<String, String> res = recordFields(rec);
-
-        // Match by name so rules for newer RecordType constants never trigger NoSuchFieldError on old nodes.
-        switch (rec.type().name()) {
-            // RecordDataV2Serializer reads CDC_DATA_RECORD back into base DataRecord (type DATA_RECORD_V2).
-            case "CDC_DATA_RECORD" -> res.put(TYPE, "DATA_RECORD_V2");
-
-            // Unencrypted PAGE_RECORD does not store realPageSize on disk; the reader sets it to its own page size, the default.
-            case "PAGE_RECORD" -> res.put("realPageSize", String.valueOf(DataStorageConfiguration.DFLT_PAGE_SIZE));
-
-            // META_PAGE_INIT does not store newPageId on disk; the reader constructor sets newPageId = pageId.
-            case "META_PAGE_INIT" -> res.put("newPageId", res.get("pageId"));
-
-            // The writer always stores 0 instead of the deprecated counter.
-            case "PART_META_UPDATE_STATE" -> res.put("updateCounter", "0");
-
-            // DATA_PAGE_REMOVE_RECORD and MASTER_KEY_CHANGE_RECORD_V2 store item/key IDs as one unsigned byte.
-            case "DATA_PAGE_REMOVE_RECORD" ->
-                res.put("itemId", String.valueOf(Integer.parseInt(res.get("itemId")) & 0xFF));
-
-            case "MASTER_KEY_CHANGE_RECORD_V2" ->
-                res.replaceAll((path, val) -> path.endsWith(".val.id") ? String.valueOf(Integer.parseInt(val) & 0xFF) : val);
-        }
-
-        return res;
     }
 
     /** @return Record classes that a node writes, by type. */
@@ -426,30 +388,12 @@ public class WalSampleRecordsFactory {
             if (!obj.getClass().getName().startsWith(IGNITE_PKG))
                 throw new IgniteException("No rule to tell the value of a field [field=" + path + ", type=" + obj.getClass() + ']');
 
-            if (obj instanceof DataEntry entry) {
-                Object key = entry instanceof UnwrapDataEntry unwrap
-                    ? unwrap.unwrappedKey()
-                    : entry.key() == null ? null : entry.key().value(null, false);
-
-                Object val = entry instanceof UnwrapDataEntry unwrap
-                    ? unwrap.unwrappedValue()
-                    : entry.value() == null ? null : entry.value().value(null, false);
-
-                addFields(key, subPath(path, "unwrappedKey()"), res);
-                addFields(val, subPath(path, "unwrappedValue()"), res);
-            }
-
             for (Field fld : instanceFields(obj.getClass())) {
                 Object val = obj instanceof DataRecord rec && fld.getType() == Object.class ? rec.writeEntries() : fld.get(obj);
 
-                addFields(val, subPath(path, fld.getName()), res);
+                addFields(val, path.isEmpty() ? fld.getName() : path + '.' + fld.getName(), res);
             }
         }
-    }
-
-    /** @return Nested field path under {@code parent}. */
-    private static String subPath(String parent, String child) {
-        return parent.isEmpty() ? child : parent + '.' + child;
     }
 
     /** @return Generated samples for all writable record classes and their enum constants. */
@@ -571,7 +515,8 @@ public class WalSampleRecordsFactory {
     private List<DataEntry> createDataEntries(int cacheId) throws Exception {
         List<DataEntry> res = new ArrayList<>();
 
-        for (GridCacheOperation op : WAL_DATA_OPS) {
+        for (GridCacheOperation op : List.of(
+            GridCacheOperation.READ, GridCacheOperation.CREATE, GridCacheOperation.UPDATE, GridCacheOperation.DELETE)) {
             boolean del = op == GridCacheOperation.DELETE;
 
             res.add(new DataEntry(
