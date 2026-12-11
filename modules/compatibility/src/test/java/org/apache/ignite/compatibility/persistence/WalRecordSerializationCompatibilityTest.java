@@ -66,6 +66,8 @@ import org.junit.runners.Parameterized;
 
 import static org.apache.ignite.compatibility.IgniteReleasedVersion.VER_2_18_0;
 import static org.apache.ignite.compatibility.IgniteReleasedVersion.since;
+import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.expectedWalFields;
+import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.extractFields;
 import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.OWNING;
 
 /**
@@ -114,9 +116,11 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         stopAllGrids();
 
-        Map<String, Map<String, String>> expected = loadResult(file);
+        Map<String, Map<String, String>> expectedFromGenerated = loadResult(file);
 
-        verifySampleSegments("current version", nodeFileTree(CONSISTENT_ID), expected, log);
+        WalReader curReader = WalReader.standalone("current version", nodeFileTree(CONSISTENT_ID), log);
+
+        verifySampleSegments(curReader, expectedFromGenerated);
     }
 
     /** Records of an encrypted cache: read with the keys, not readable without them. */
@@ -149,29 +153,29 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         cur.cluster().state(ClusterState.ACTIVE);
 
-        verifyEncryptedRecords("current version", nodeFileTree(CONSISTENT_ID), logged, cur.context().cache().context(), log);
+        verifyEncryptedRecords(cur, logged);
     }
 
     /**
-     * Generates random sample records, captures their expected fields before logging, writes them into dedicated
-     * WAL segments {@link #SAMPLES_FIRST_SEGMENT}..{@link #SAMPLES_LAST_SEGMENT}, and verifies that {@code node}
-     * itself reads them back identically.
+     * Generates random sample records in memory, snapshots their expected post-WAL fields before logging, writes them
+     * into dedicated WAL segments {@link #SAMPLES_FIRST_SEGMENT}..{@link #SAMPLES_LAST_SEGMENT}, and checks that
+     * {@code node} itself reads them back from WAL with the same fields.
      *
-     * @return Expected field values by sample name in WAL order.
+     * @return Expected post-WAL field values captured from the generated records, by sample name in WAL order.
      */
     static LinkedHashMap<String, Map<String, String>> logSampleRecords(IgniteEx node) throws Exception {
         node.cluster().state(ClusterState.ACTIVE);
 
         node.getOrCreateCache(CACHE_NAME);
 
-        Map<String, WALRecord> samples = WalSampleRecordsFactory.samples(node, CACHE_NAME);
+        Map<String, WALRecord> generatedSamples = WalSampleRecordsFactory.samples(node, CACHE_NAME);
 
-        assertFalse("No sample WAL records to log", samples.isEmpty());
+        assertFalse("No sample WAL records to log", generatedSamples.isEmpty());
 
-        LinkedHashMap<String, Map<String, String>> expected = new LinkedHashMap<>();
+        LinkedHashMap<String, Map<String, String>> expectedFromGenerated = new LinkedHashMap<>();
 
-        for (Map.Entry<String, WALRecord> e : samples.entrySet())
-            expected.put(e.getKey(), WalSampleRecordsFactory.expectedFields(e.getValue()));
+        for (Map.Entry<String, WALRecord> e : generatedSamples.entrySet())
+            expectedFromGenerated.put(e.getKey(), expectedWalFields(e.getValue()));
 
         GridCacheSharedContext<?, ?> cctx = node.context().cache().context();
 
@@ -182,10 +186,10 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         try {
             int idx = 0;
-            int lastIdx = samples.size() - 1;
-            int switchAt = samples.size() / 2;
+            int lastIdx = generatedSamples.size() - 1;
+            int switchAt = generatedSamples.size() / 2;
 
-            for (WALRecord rec : samples.values()) {
+            for (WALRecord generated : generatedSamples.values()) {
                 // The samples get two segments of their own. The rollover halfway makes the reader cross a segment
                 // boundary: a switch segment record and the header of the next segment.
                 RolloverType rollover = RolloverType.NONE;
@@ -195,7 +199,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
                 else if (idx == switchAt || idx == lastIdx)
                     rollover = RolloverType.CURRENT_SEGMENT;
 
-                WALPointer ptr = cctx.wal().log(rec, rollover);
+                WALPointer ptr = cctx.wal().log(generated, rollover);
 
                 if (idx == 0)
                     firstPtr = ptr;
@@ -211,71 +215,61 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         assertEquals("Unexpected start segment for sample records", SAMPLES_FIRST_SEGMENT, firstPtr.index());
         assertEquals("Unexpected end segment for sample records", SAMPLES_LAST_SEGMENT, lastPtr.index());
 
-        verifySampleSegments("writer node " + node.version(), node.context().pdsFolderResolver().fileTree(), expected, node.log());
+        verifySampleSegments(WalReader.standalone(node), expectedFromGenerated);
 
-        return expected;
+        return expectedFromGenerated;
     }
 
     /**
-     * Reads dedicated WAL segments {@link #SAMPLES_FIRST_SEGMENT}..{@link #SAMPLES_LAST_SEGMENT} via
-     * {@link IgniteWalIteratorFactory} without starting an Ignite node, and verifies that every record matches
-     * {@code expected}.
+     * Reads dedicated WAL segments {@link #SAMPLES_FIRST_SEGMENT}..{@link #SAMPLES_LAST_SEGMENT} via {@code reader}
+     * and checks that every record deserialized from WAL matches the fields captured from the generated record.
      */
     private static void verifySampleSegments(
-        String reader,
-        NodeFileTree ft,
-        Map<String, Map<String, String>> expected,
-        IgniteLogger log
+        WalReader reader,
+        Map<String, Map<String, String>> expectedFromGenerated
     ) throws Exception {
-        assertFalse("No sample WAL records were logged", expected.isEmpty());
+        assertFalse("No sample WAL records were logged", expectedFromGenerated.isEmpty());
 
-        IteratorParametersBuilder params = new IteratorParametersBuilder()
-            .log(log)
-            .fileTree(ft)
-            .filesOrDirs(ft.wal())
-            .from(new WALPointer(SAMPLES_FIRST_SEGMENT, 0, 0))
-            .to(new WALPointer(SAMPLES_LAST_SEGMENT, Integer.MAX_VALUE, 0))
-            .strictBoundsCheck(true);
+        List<WALRecord> recordsFromWal = new ArrayList<>();
 
-        List<WALRecord> records = new ArrayList<>();
-
-        try (WALIterator it = new IgniteWalIteratorFactory(log).iterator(params)) {
+        try (WALIterator it = reader.iterator(SAMPLES_FIRST_SEGMENT, SAMPLES_LAST_SEGMENT)) {
             for (IgniteBiTuple<WALPointer, WALRecord> tup : it)
-                records.add(tup.get2());
+                recordsFromWal.add(tup.get2());
         }
         catch (Exception e) {
-            String next = expected.keySet().stream().skip(records.size()).findFirst().orElse(null);
+            String next = expectedFromGenerated.keySet().stream().skip(recordsFromWal.size()).findFirst().orElse(null);
 
-            throw new IgniteCheckedException("Failed to read the WAL by " + reader + " [recordsRead=" + records.size() +
-                ", nextSample=" + next + ']', e);
+            throw new IgniteCheckedException("Failed to read the WAL by " + reader +
+                " [recordsRead=" + recordsFromWal.size() + ", nextSample=" + next + ']', e);
         }
 
-        if (expected.size() != records.size()) {
-            fail("Sample count read by " + reader + " differs from logged sample count [expected=" + expected.size() +
-                ", actual=" + records.size() + ", samples=" + expected.keySet() +
-                ", readTypes=" + records.stream().map(WALRecord::type).toList() + ']');
+        if (expectedFromGenerated.size() != recordsFromWal.size()) {
+            fail("Sample count read by " + reader + " differs from logged sample count [expected=" +
+                expectedFromGenerated.size() + ", actual=" + recordsFromWal.size() +
+                ", samples=" + expectedFromGenerated.keySet() +
+                ", readTypes=" + recordsFromWal.stream().map(WALRecord::type).toList() + ']');
         }
 
         List<String> diffs = new ArrayList<>();
         int idx = 0;
 
-        for (Map.Entry<String, Map<String, String>> e : expected.entrySet()) {
-            List<String> diff = fieldsDiff(e.getValue(), WalSampleRecordsFactory.fields(records.get(idx++)));
+        for (Map.Entry<String, Map<String, String>> e : expectedFromGenerated.entrySet()) {
+            List<String> diff = fieldsDiff(e.getValue(), extractFields(recordsFromWal.get(idx++)));
 
             if (!diff.isEmpty())
                 diffs.add(e.getKey() + ": " + diff);
         }
 
         if (!diffs.isEmpty())
-            fail("Fields of WAL records read by " + reader + " differ:\n" + String.join("\n", diffs));
+            fail("Fields of WAL records read by " + reader + " differ from generated records:\n" + String.join("\n", diffs));
     }
 
     /**
-     * Generates records for an encrypted cache (including a mixed {@link DataRecord} with encrypted and plain
-     * entries), captures their expected fields before logging, writes them to the WAL, and verifies reading them
-     * with and without keys on {@code node} itself.
+     * Generates encrypted-cache records in memory (a whole-record encrypted {@link PartitionMetaStateRecord} and a
+     * {@link DataRecord} mixing encrypted and plain cache entries), snapshots their expected fields before logging,
+     * writes them to WAL, and self-checks reading them with and without keys on {@code node}.
      *
-     * @return Positions and expected field maps of the logged encrypted records.
+     * @return WAL positions and pre-log expected field maps of both encrypted records.
      */
     private static EncryptedRecords logEncryptedRecords(IgniteEx node) throws Exception {
         node.cluster().state(ClusterState.ACTIVE);
@@ -283,60 +277,60 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         node.getOrCreateCache(new CacheConfiguration<>(CACHE_NAME).setEncryptionEnabled(true));
         node.getOrCreateCache(PLAIN_CACHE_NAME);
 
-        List<DataEntry> entries = new ArrayList<>(WalSampleRecordsFactory.dataEntries(node, CACHE_NAME));
-        entries.addAll(WalSampleRecordsFactory.dataEntries(node, PLAIN_CACHE_NAME));
+        PartitionMetaStateRecord generatedPartState =
+            new PartitionMetaStateRecord(CU.cacheId(CACHE_NAME), 1, OWNING, 0);
 
-        EncryptedRecords res = new EncryptedRecords(
-            logToWal(node, new PartitionMetaStateRecord(CU.cacheId(CACHE_NAME), 1, OWNING, 0)),
-            logToWal(node, new DataRecord(entries, 1_000L))
+        List<DataEntry> mixedEntries = new ArrayList<>(WalSampleRecordsFactory.dataEntries(node, CACHE_NAME));
+        mixedEntries.addAll(WalSampleRecordsFactory.dataEntries(node, PLAIN_CACHE_NAME));
+
+        DataRecord generatedMixedData = new DataRecord(mixedEntries, 1_000L);
+
+        EncryptedRecords logged = new EncryptedRecords(
+            logToWal(node, generatedPartState),
+            logToWal(node, generatedMixedData)
         );
-
-        GridCacheSharedContext<?, ?> cctx = node.context().cache().context();
 
         // After a checkpoint these records are not applied on the next start.
-        cctx.database().waitForCheckpoint("WAL compatibility test");
+        node.context().cache().context().database().waitForCheckpoint("WAL compatibility test");
 
-        verifyEncryptedRecords(
-            "writer node " + node.version(),
-            node.context().pdsFolderResolver().fileTree(),
-            res,
-            cctx,
-            node.log()
-        );
+        verifyEncryptedRecords(node, logged);
 
-        return res;
+        return logged;
     }
 
-    /** Captures expected fields before logging, then writes and flushes {@code rec} to the WAL. */
-    private static LoggedRecord logToWal(IgniteEx node, WALRecord rec) throws Exception {
-        Map<String, String> fields = WalSampleRecordsFactory.expectedFields(rec);
+    /** Snapshots expected post-WAL fields from {@code generated} before logging, then writes and flushes it to WAL. */
+    private static LoggedRecord logToWal(IgniteEx node, WALRecord generated) throws Exception {
+        Map<String, String> expectedFromGenerated = expectedWalFields(generated);
 
         GridCacheSharedContext<?, ?> cctx = node.context().cache().context();
 
-        WALPointer ptr = cctx.wal().log(rec);
+        WALPointer walPtr = cctx.wal().log(generated);
 
-        cctx.wal().flush(ptr, true);
+        cctx.wal().flush(walPtr, true);
 
-        return new LoggedRecord(ptr.index(), ptr.fileOffset(), fields);
+        return new LoggedRecord(walPtr.index(), walPtr.fileOffset(), expectedFromGenerated);
     }
 
-    /** Verifies reading both logged encrypted records with encryption keys ({@code cctx}) and without them. */
-    private static void verifyEncryptedRecords(
-        String reader,
-        NodeFileTree ft,
-        EncryptedRecords logged,
-        GridCacheSharedContext<?, ?> cctx,
-        IgniteLogger log
-    ) throws Exception {
-        LoggedRecord partState = logged.partState();
-        LoggedRecord data = logged.data();
+    /**
+     * Verifies encrypted WAL records on {@code node}:
+     * with encryption keys, WAL deserialization restores the fields captured from the generated records;
+     * without keys, encrypted payloads remain masked while plain entries of the mixed DataRecord remain readable.
+     */
+    private static void verifyEncryptedRecords(IgniteEx node, EncryptedRecords logged) throws Exception {
+        LoggedRecord loggedPart = logged.partState();
+        LoggedRecord loggedData = logged.mixedData();
 
-        assertSameFields(reader + " with keys", partState.fields(),
-            WalSampleRecordsFactory.fields(readWalAt(ft, partState, cctx, log)));
-        assertSameFields(reader + " with keys", data.fields(),
-            WalSampleRecordsFactory.fields(readWalAt(ft, data, cctx, log)));
+        WalReader withKeys = WalReader.withKeys(node);
 
-        WALRecord partWithoutKeys = readWalAt(ft, partState, null, log);
+        WALRecord partFromWal = withKeys.readAt(loggedPart.walPointer());
+        assertSameFields(withKeys, loggedPart.expectedFromGenerated(), partFromWal);
+
+        WALRecord dataFromWal = withKeys.readAt(loggedData.walPointer());
+        assertSameFields(withKeys, loggedData.expectedFromGenerated(), dataFromWal);
+
+        WalReader withoutKeys = WalReader.withoutKeys(node);
+
+        WALRecord partWithoutKeys = withoutKeys.readAt(loggedPart.walPointer());
 
         assertTrue("Expected EncryptedRecord without keys", partWithoutKeys instanceof EncryptedRecord);
 
@@ -345,38 +339,38 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         assertEquals(CU.cacheId(CACHE_NAME), encPart.groupId());
         assertEquals(RecordType.PART_META_UPDATE_STATE, encPart.plainRecordType());
 
-        WALRecord dataWithoutKeys = readWalAt(ft, data, null, log);
+        WALRecord dataWithoutKeys = withoutKeys.readAt(loggedData.walPointer());
 
         assertTrue("Expected DataRecord without keys", dataWithoutKeys instanceof DataRecord);
 
-        List<DataEntry> entries = ((DataRecord)dataWithoutKeys).writeEntries();
+        List<DataEntry> entriesFromWal = ((DataRecord)dataWithoutKeys).writeEntries();
         List<GridCacheOperation> expOps = WalSampleRecordsFactory.WAL_DATA_OPS;
         int opsCnt = expOps.size();
 
-        assertEquals("Unexpected mixed DataRecord size", 2 * opsCnt, entries.size());
+        assertEquals("Unexpected mixed DataRecord size", 2 * opsCnt, entriesFromWal.size());
 
-        Map<String, String> expectedPlainFields = new LinkedHashMap<>(data.fields());
+        Map<String, String> expectedReadableFields = new LinkedHashMap<>(loggedData.expectedFromGenerated());
 
         for (int i = 0; i < opsCnt; i++) {
-            DataEntry enc = entries.get(i);
+            DataEntry encryptedEntry = entriesFromWal.get(i);
 
-            assertTrue("Expected EncryptedDataEntry marker at index " + i, enc instanceof EncryptedDataEntry);
-            assertNull(enc.key());
-            assertNull(enc.value());
+            assertTrue("Expected EncryptedDataEntry marker at index " + i,
+                encryptedEntry instanceof EncryptedDataEntry);
+            assertNull(encryptedEntry.key());
+            assertNull(encryptedEntry.value());
 
-            String encPrefix = "writeEntries[" + i + "].";
+            String maskedEntryPrefix = "writeEntries[" + i + "].";
 
-            expectedPlainFields.keySet().removeIf(path -> path.startsWith(encPrefix));
+            expectedReadableFields.keySet().removeIf(path -> path.startsWith(maskedEntryPrefix));
 
-            DataEntry plain = entries.get(opsCnt + i);
+            DataEntry plainEntry = entriesFromWal.get(opsCnt + i);
 
             assertTrue("Expected UnwrapDataEntry for plain entry at index " + (opsCnt + i),
-                plain instanceof UnwrapDataEntry);
-            assertEquals(expOps.get(i), plain.op());
+                plainEntry instanceof UnwrapDataEntry);
+            assertEquals(expOps.get(i), plainEntry.op());
         }
 
-        assertSameFields(reader + " without keys", expectedPlainFields,
-            WalSampleRecordsFactory.fields(dataWithoutKeys));
+        assertSameFields(withoutKeys, expectedReadableFields, dataWithoutKeys);
     }
 
     /** Saves the result or failure of the action to the file so remote JVM assertions surface directly in JUnit. */
@@ -411,39 +405,17 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         return (T)res;
     }
 
-    /** @return Record that the standard WAL reader reads at the exact logged position. */
-    private static WALRecord readWalAt(
-        NodeFileTree ft,
-        LoggedRecord logged,
-        @Nullable GridCacheSharedContext<?, ?> cctx,
-        IgniteLogger log
-    ) throws IgniteCheckedException {
-        WALPointer expPtr = new WALPointer(logged.idx(), logged.off(), 0);
-
-        IteratorParametersBuilder params = new IteratorParametersBuilder()
-            .log(log)
-            .sharedContext(cctx)
-            .filesOrDirs(ft.wal())
-            .from(expPtr);
-
-        try (WALIterator it = new IgniteWalIteratorFactory(log).iterator(params)) {
-            assertTrue("No WAL record at " + expPtr, it.hasNext());
-
-            IgniteBiTuple<WALPointer, WALRecord> tup = it.next();
-
-            assertEquals("Unexpected WAL pointer", expPtr, tup.get1());
-
-            return tup.get2();
-        }
-    }
-
-    /** Each expected field must have the same value; other fields are allowed. */
-    private static void assertSameFields(String reader, Map<String, String> expected, Map<String, String> actual) {
-        List<String> diff = fieldsDiff(expected, actual);
+    /** Each expected field must match the record read from WAL; extra fields on newer versions are allowed. */
+    private static void assertSameFields(
+        WalReader reader,
+        Map<String, String> expectedFromGenerated,
+        WALRecord recordFromWal
+    ) throws Exception {
+        List<String> diff = fieldsDiff(expectedFromGenerated, extractFields(recordFromWal));
 
         if (!diff.isEmpty()) {
-            fail("Fields of the WAL record read by " + reader + " differ [type=" +
-                expected.get(WalSampleRecordsFactory.TYPE) + "]: " + diff);
+            fail("Fields of WAL record read by " + reader + " differ from generated record [type=" +
+                expectedFromGenerated.get(WalSampleRecordsFactory.TYPE) + "]: " + diff);
         }
     }
 
@@ -467,9 +439,112 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
             .setDefaultDataRegionConfiguration(new DataRegionConfiguration().setPersistenceEnabled(true)));
     }
 
-    /** Logged encrypted cache records covering {@code ENCRYPTED_RECORD_V2} and {@code ENCRYPTED_DATA_RECORD_V3}. */
-    private record EncryptedRecords(LoggedRecord partState, LoggedRecord data) implements Serializable {}
+    /** Reads WAL files from disk via {@link IgniteWalIteratorFactory}, with or without node encryption keys. */
+    private static final class WalReader {
+        /** Reader description for failure messages. */
+        private final String desc;
 
-    /** Position of a logged record and its expected fields. */
-    private record LoggedRecord(long idx, int off, Map<String, String> fields) implements Serializable {}
+        /** Node storage directories. */
+        private final NodeFileTree ft;
+
+        /** Cache context holding encryption keys, or {@code null} for standalone reading without keys. */
+        @Nullable private final GridCacheSharedContext<?, ?> cctx;
+
+        /** Logger. */
+        private final IgniteLogger log;
+
+        /** */
+        private WalReader(
+            String desc,
+            NodeFileTree ft,
+            @Nullable GridCacheSharedContext<?, ?> cctx,
+            IgniteLogger log
+        ) {
+            this.desc = desc;
+            this.ft = ft;
+            this.cctx = cctx;
+            this.log = log;
+        }
+
+        /** @return Standalone WAL reader without a running node or encryption keys. */
+        static WalReader standalone(String desc, NodeFileTree ft, IgniteLogger log) {
+            return new WalReader(desc, ft, null, log);
+        }
+
+        /** @return Standalone WAL reader over {@code node}'s WAL files without using {@code node}'s cache context. */
+        static WalReader standalone(IgniteEx node) {
+            return standalone("writer node " + node.version(), node.context().pdsFolderResolver().fileTree(), node.log());
+        }
+
+        /** @return WAL reader configured with {@code node}'s encryption keys. */
+        static WalReader withKeys(IgniteEx node) {
+            return new WalReader(
+                "node " + node.version() + " with keys",
+                node.context().pdsFolderResolver().fileTree(),
+                node.context().cache().context(),
+                node.log()
+            );
+        }
+
+        /** @return WAL reader over {@code node}'s WAL files without encryption keys. */
+        static WalReader withoutKeys(IgniteEx node) {
+            return standalone(
+                "node " + node.version() + " without keys",
+                node.context().pdsFolderResolver().fileTree(),
+                node.log()
+            );
+        }
+
+        /** @return Single WAL record read at the exact {@code ptr}. */
+        WALRecord readAt(WALPointer ptr) throws IgniteCheckedException {
+            try (WALIterator it = new IgniteWalIteratorFactory(log).iterator(params().from(ptr))) {
+                assertTrue("No WAL record at " + ptr + " when read by " + desc, it.hasNext());
+
+                IgniteBiTuple<WALPointer, WALRecord> tup = it.next();
+
+                assertEquals("Unexpected WAL pointer read by " + desc, ptr, tup.get1());
+
+                return tup.get2();
+            }
+        }
+
+        /** @return WAL iterator over segments {@code firstSeg..lastSeg}. */
+        WALIterator iterator(long firstSeg, long lastSeg) throws IgniteCheckedException {
+            IteratorParametersBuilder segParams = params()
+                .from(new WALPointer(firstSeg, 0, 0))
+                .to(new WALPointer(lastSeg, Integer.MAX_VALUE, 0))
+                .strictBoundsCheck(true);
+
+            return new IgniteWalIteratorFactory(log).iterator(segParams);
+        }
+
+        /** @return Base iterator parameters for this reader's WAL directory and key context. */
+        private IteratorParametersBuilder params() {
+            IteratorParametersBuilder b = new IteratorParametersBuilder()
+                .log(log)
+                .filesOrDirs(ft.wal());
+
+            return cctx != null ? b.sharedContext(cctx) : b.fileTree(ft);
+        }
+
+        /** {@inheritDoc} */
+        @Override public String toString() {
+            return desc;
+        }
+    }
+
+    /** Logged encrypted cache records covering {@code ENCRYPTED_RECORD_V2} and {@code ENCRYPTED_DATA_RECORD_V3}. */
+    private record EncryptedRecords(LoggedRecord partState, LoggedRecord mixedData) implements Serializable {}
+
+    /** WAL position of a logged record and the expected fields captured from the generated record before logging. */
+    private record LoggedRecord(
+        long segIdx,
+        int fileOff,
+        Map<String, String> expectedFromGenerated
+    ) implements Serializable {
+        /** @return Exact position of this record in the WAL segment on disk. */
+        WALPointer walPointer() {
+            return new WALPointer(segIdx, fileOff, 0);
+        }
+    }
 }

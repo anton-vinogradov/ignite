@@ -93,7 +93,7 @@ public class WalSampleRecordsFactory {
 
     /**
      * Constructor-only enums that records store in the WAL by ordinal, mapped from {@link #ctorEnumKey}
-     * ({@code RecordSimpleName:EnumClassName}) to the virtual field name extracted by {@link #fields(WALRecord)}.
+     * ({@code RecordSimpleName:EnumClassName}) to the virtual field name extracted by {@link #extractFields(WALRecord)}.
      */
     static final Map<String, String> CTOR_ENUM_FIELDS = Map.of(
         ctorEnumKey(PartitionMetaStateRecord.class, GridDhtPartitionState.class), "partitionState()");
@@ -154,12 +154,12 @@ public class WalSampleRecordsFactory {
         return new WalSampleRecordsFactory(node, cacheName).entries;
     }
 
-    /** @return Expected field values of {@code rec} after an unencrypted WAL round-trip. */
-    static Map<String, String> expectedFields(WALRecord rec) throws Exception {
-        Map<String, String> res = fields(rec);
+    /** @return Field values of {@code generated} normalized for an unencrypted WAL round-trip. */
+    static Map<String, String> expectedWalFields(WALRecord generated) throws Exception {
+        Map<String, String> res = extractFields(generated);
 
         // Match by name so rules for newer RecordType constants never trigger NoSuchFieldError on old nodes.
-        switch (rec.type().name()) {
+        switch (generated.type().name()) {
             // RecordDataV2Serializer reads CDC_DATA_RECORD back into base DataRecord (type DATA_RECORD_V2).
             case "CDC_DATA_RECORD" -> res.put(TYPE, "DATA_RECORD_V2");
 
@@ -215,8 +215,8 @@ public class WalSampleRecordsFactory {
         return (WALRecord)fill(GridUnsafe.allocateInstance(cls));
     }
 
-    /** @return Field values of the record by field path. */
-    static Map<String, String> fields(WALRecord rec) throws Exception {
+    /** @return Field values extracted from {@code rec} by field path. */
+    static Map<String, String> extractFields(WALRecord rec) throws Exception {
         Map<String, String> res = new TreeMap<>();
 
         res.put(TYPE, String.valueOf(rec.type()));
