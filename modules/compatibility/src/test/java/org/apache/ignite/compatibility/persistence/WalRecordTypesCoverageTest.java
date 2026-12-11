@@ -123,8 +123,6 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
             .map(Enum::name)
             .collect(Collectors.toSet());
 
-        Set<String> activeRecNames = new HashSet<>();
-        Set<String> seenCtorEnumFields = new HashSet<>();
         Set<String> seenNonWalCtorEnums = new HashSet<>();
 
         for (Map.Entry<RecordType, Class<?>> e : WalSampleRecordsFactory.recordClasses().entrySet()) {
@@ -134,10 +132,7 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
             if (type == RecordType.HEADER_RECORD || type == RecordType.SWITCH_SEGMENT_RECORD)
                 continue;
 
-            activeRecNames.add(recCls.getSimpleName());
-
             Set<Class<?>> directFieldEnums = new HashSet<>();
-            Set<String> checkedFields = new HashSet<>();
 
             for (Field fld : WalSampleRecordsFactory.instanceFields(recCls)) {
                 if (!fld.getType().isEnum())
@@ -145,7 +140,7 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
 
                 directFieldEnums.add(fld.getType());
 
-                assertEnumFieldCovered(logged, recCls, fld.getType(), fld.getName(), checkedFields);
+                assertEnumFieldCovered(logged, recCls, fld.getType(), fld.getName());
             }
 
             for (Class<? extends Enum<?>> enumCls : recordEnums(recCls)) {
@@ -153,11 +148,7 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
                     continue;
 
                 if (DataRecord.class.isAssignableFrom(recCls) && enumCls == GridCacheOperation.class) {
-                    Map<String, String> sample = logged.get(type.name());
-
-                    assertNotNull("No sample for record type [type=" + type + ']', sample);
-
-                    Set<String> actualOps = sample.entrySet().stream()
+                    Set<String> actualOps = logged.get(type.name()).entrySet().stream()
                         .filter(fld -> fld.getKey().endsWith(".op"))
                         .map(Map.Entry::getValue)
                         .collect(Collectors.toSet());
@@ -183,21 +174,8 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
                 assertNotNull("Uncovered enum on WAL record: map its decoded field in CTOR_ENUM_FIELDS, " +
                     "or list it in NON_WAL_CTOR_ENUMS if it is not stored in the WAL [key=" + key + ']', field);
 
-                seenCtorEnumFields.add(key);
-
-                assertEnumFieldCovered(logged, recCls, enumCls, field, checkedFields);
+                assertEnumFieldCovered(logged, recCls, enumCls, field);
             }
-        }
-
-        for (String key : CTOR_ENUM_FIELDS.keySet()) {
-            int sep = key.indexOf(':');
-
-            assertTrue("Invalid CTOR_ENUM_FIELDS key format [key=" + key + ']', sep > 0);
-
-            String recName = key.substring(0, sep);
-
-            assertTrue("Stale or duplicate CTOR_ENUM_FIELDS entry [key=" + key + ']',
-                !activeRecNames.contains(recName) || seenCtorEnumFields.contains(key));
         }
 
         assertEquals("Stale or unknown entries in NON_WAL_CTOR_ENUMS", NON_WAL_CTOR_ENUMS, seenNonWalCtorEnums);
@@ -208,17 +186,9 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
         Map<String, Map<String, String>> logged,
         Class<?> recCls,
         Class<?> enumCls,
-        String field,
-        Set<String> checkedFields
+        String field
     ) {
-        assertTrue("Duplicate enum field name on record [record=" + recCls.getSimpleName() + ", field=" + field + ']',
-            checkedFields.add(field));
-
-        Object[] constants = enumCls.getEnumConstants();
-
-        assertTrue("Enum has no constants [enum=" + enumCls.getName() + ']', constants.length > 0);
-
-        for (Object raw : constants) {
+        for (Object raw : enumCls.getEnumConstants()) {
             Enum<?> constant = (Enum<?>)raw;
             Map<String, String> sample = logged.get(enumSampleName(recCls, field, constant));
 

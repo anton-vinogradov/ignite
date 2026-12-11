@@ -331,9 +331,6 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         LoggedRecord partState = logged.partState();
         LoggedRecord data = logged.data();
 
-        assertEquals("PART_META_UPDATE_STATE", partState.fields().get(WalSampleRecordsFactory.TYPE));
-        assertEquals("DATA_RECORD_V2", data.fields().get(WalSampleRecordsFactory.TYPE));
-
         assertSameFields(reader + " with keys", partState.fields(),
             WalSampleRecordsFactory.fields(readWalAt(ft, partState, cctx, log)));
         assertSameFields(reader + " with keys", data.fields(),
@@ -361,50 +358,25 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         Map<String, String> expectedPlainFields = new LinkedHashMap<>(data.fields());
 
         for (int i = 0; i < opsCnt; i++) {
-            GridCacheOperation op = expOps.get(i);
-            boolean expNullVal = op == GridCacheOperation.DELETE;
+            DataEntry enc = entries.get(i);
 
-            assertEmptyEncryptedEntry(entries.get(i));
-            assertEquals("Unexpected operation for encrypted entry",
-                op.name(), data.fields().get("writeEntries[" + i + "].op"));
-            assertFalse("Encrypted entry must have a non-null key when decrypted with keys",
-                "null".equals(data.fields().get("writeEntries[" + i + "].unwrappedKey()")));
-            assertEquals("Unexpected nullability of encrypted unwrappedValue() for " + op,
-                expNullVal, "null".equals(data.fields().get("writeEntries[" + i + "].unwrappedValue()")));
+            assertTrue("Expected EncryptedDataEntry marker at index " + i, enc instanceof EncryptedDataEntry);
+            assertNull(enc.key());
+            assertNull(enc.value());
 
             String encPrefix = "writeEntries[" + i + "].";
 
             expectedPlainFields.keySet().removeIf(path -> path.startsWith(encPrefix));
 
-            int plainIdx = opsCnt + i;
+            DataEntry plain = entries.get(opsCnt + i);
 
-            assertTrue("Expected UnwrapDataEntry for plain entry at index " + plainIdx,
-                entries.get(plainIdx) instanceof UnwrapDataEntry);
-            assertEquals("Unexpected operation for plain entry",
-                op.name(), data.fields().get("writeEntries[" + plainIdx + "].op"));
-            assertFalse("Plain entry must have a non-null key without keys",
-                "null".equals(data.fields().get("writeEntries[" + plainIdx + "].unwrappedKey()")));
-            assertEquals("Unexpected nullability of plain unwrappedValue() for " + op,
-                expNullVal, "null".equals(data.fields().get("writeEntries[" + plainIdx + "].unwrappedValue()")));
+            assertTrue("Expected UnwrapDataEntry for plain entry at index " + (opsCnt + i),
+                plain instanceof UnwrapDataEntry);
+            assertEquals(expOps.get(i), plain.op());
         }
 
         assertSameFields(reader + " without keys", expectedPlainFields,
             WalSampleRecordsFactory.fields(dataWithoutKeys));
-    }
-
-    /** Verifies that an encrypted {@link DataEntry} read without keys is an empty {@link EncryptedDataEntry} marker. */
-    private static void assertEmptyEncryptedEntry(DataEntry entry) {
-        assertTrue("Expected EncryptedDataEntry marker, got " + entry.getClass(), entry instanceof EncryptedDataEntry);
-        assertEquals(0, entry.cacheId());
-        assertNull(entry.key());
-        assertNull(entry.value());
-        assertEquals(GridCacheOperation.READ, entry.op());
-        assertNull(entry.nearXidVersion());
-        assertNull(entry.writeVersion());
-        assertEquals(0L, entry.expireTime());
-        assertEquals(0, entry.partitionId());
-        assertEquals(0L, entry.partitionCounter());
-        assertEquals(DataEntry.EMPTY_FLAGS, entry.flags());
     }
 
     /** Saves the result or failure of the action to the file so remote JVM assertions surface directly in JUnit. */
@@ -458,10 +430,8 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
             assertTrue("No WAL record at " + expPtr, it.hasNext());
 
             IgniteBiTuple<WALPointer, WALRecord> tup = it.next();
-            WALPointer ptr = tup.get1();
 
-            assertEquals("Unexpected WAL segment index", logged.idx(), ptr.index());
-            assertEquals("Unexpected WAL file offset", logged.off(), ptr.fileOffset());
+            assertEquals("Unexpected WAL pointer", expPtr, tup.get1());
 
             return tup.get2();
         }

@@ -484,12 +484,11 @@ public class WalSampleRecordsFactory {
             }
         }
 
-        List<Constructor<?>> enumCtors = Arrays.stream(cls.getDeclaredConstructors())
-            .filter(c -> Arrays.stream(c.getParameterTypes()).anyMatch(Class::isEnum))
+        List<Constructor<?>> ctors = Arrays.stream(cls.getDeclaredConstructors())
             .sorted(Comparator.<Constructor<?>>comparingInt(Constructor::getParameterCount).reversed())
             .toList();
 
-        for (Constructor<?> enumCtor : enumCtors) {
+        for (Constructor<?> enumCtor : ctors) {
             Class<?>[] rawTypes = enumCtor.getParameterTypes();
             Type[] genTypes = enumCtor.getGenericParameterTypes();
 
