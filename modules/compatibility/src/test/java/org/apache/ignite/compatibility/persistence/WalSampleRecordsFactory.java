@@ -87,6 +87,17 @@ public class WalSampleRecordsFactory {
     static final Set<String> NOT_WRITTEN = Set.of(
         "BTREE_FORWARD_PAGE_SPLIT", "BTREE_PAGE_INNER_REPLACE", "BTREE_PAGE_MERGE", "ENCRYPTED_RECORD", "MASTER_KEY_CHANGE_RECORD");
 
+    /** Operations that {@link DataEntry} allows in the WAL. */
+    static final List<GridCacheOperation> WAL_DATA_OPS = List.of(
+        GridCacheOperation.READ, GridCacheOperation.CREATE, GridCacheOperation.UPDATE, GridCacheOperation.DELETE);
+
+    /**
+     * Constructor-only enums that records store in the WAL by ordinal, mapped from {@link #ctorEnumKey}
+     * ({@code RecordSimpleName:EnumClassName}) to the virtual field name extracted by {@link #fields(WALRecord)}.
+     */
+    static final Map<String, String> CTOR_ENUM_FIELDS = Map.of(
+        "PartitionMetaStateRecord:" + GridDhtPartitionState.class.getName(), "partitionState()");
+
     /** Ignite package. */
     static final String IGNITE_PKG = "org.apache.ignite.";
 
@@ -128,9 +139,14 @@ public class WalSampleRecordsFactory {
         return new WalSampleRecordsFactory(node, cacheName).createSamples();
     }
 
-    /** @return Sample key for {@code constant} of {@code enumCls} on {@code recCls}. */
-    static String enumSampleName(Class<?> recCls, Class<?> enumCls, Enum<?> constant) {
-        return recCls.getSimpleName() + '.' + enumCls.getName() + '.' + constant.name();
+    /** @return Key in {@link #CTOR_ENUM_FIELDS} for {@code enumCls} on {@code recCls}. */
+    static String ctorEnumKey(Class<?> recCls, Class<?> enumCls) {
+        return recCls.getSimpleName() + ':' + enumCls.getName();
+    }
+
+    /** @return Sample key for {@code constant} stored under {@code field} of {@code recCls}. */
+    static String enumSampleName(Class<?> recCls, String field, Enum<?> constant) {
+        return recCls.getSimpleName() + '.' + field + '.' + constant.name();
     }
 
     /** @return Sample data entries for all WAL-supported {@link GridCacheOperation}s. */
@@ -205,8 +221,10 @@ public class WalSampleRecordsFactory {
 
         res.put(TYPE, String.valueOf(rec.type()));
 
-        if (rec instanceof PartitionMetaStateRecord partRec)
-            res.put("partitionState()", String.valueOf(GridDhtPartitionState.fromOrdinal(partRec.state())));
+        if (rec instanceof PartitionMetaStateRecord partRec) {
+            res.put(CTOR_ENUM_FIELDS.get(ctorEnumKey(PartitionMetaStateRecord.class, GridDhtPartitionState.class)),
+                String.valueOf(GridDhtPartitionState.fromOrdinal(partRec.state())));
+        }
 
         addFields(rec, "", res);
 
@@ -451,19 +469,18 @@ public class WalSampleRecordsFactory {
         return res;
     }
 
-    /** Adds a sample record per constant for any enum accepted by {@code cls} fields or constructors. */
+    /** Adds a sample record per constant for every direct enum field and WAL-stored constructor enum of {@code cls}. */
     private void addEnumSamples(Class<?> cls, Map<String, WALRecord> res) throws Exception {
         for (Field fld : instanceFields(cls)) {
             if (!fld.getType().isEnum())
                 continue;
 
             for (Object constant : fld.getType().getEnumConstants()) {
-                String name = enumSampleName(cls, fld.getType(), (Enum<?>)constant);
                 WALRecord rec = create(cls);
 
                 fld.set(rec, constant);
 
-                res.put(name, rec);
+                res.put(enumSampleName(cls, fld.getName(), (Enum<?>)constant), rec);
             }
         }
 
@@ -473,17 +490,19 @@ public class WalSampleRecordsFactory {
             .toList();
 
         for (Constructor<?> enumCtor : enumCtors) {
-            enumCtor.setAccessible(true);
-
             Class<?>[] rawTypes = enumCtor.getParameterTypes();
             Type[] genTypes = enumCtor.getGenericParameterTypes();
 
             for (int p = 0; p < rawTypes.length; p++) {
-                if (!rawTypes[p].isEnum())
+                String field = rawTypes[p].isEnum() ? CTOR_ENUM_FIELDS.get(ctorEnumKey(cls, rawTypes[p])) : null;
+
+                if (field == null)
                     continue;
 
+                enumCtor.setAccessible(true);
+
                 for (Object constant : rawTypes[p].getEnumConstants()) {
-                    String name = enumSampleName(cls, rawTypes[p], (Enum<?>)constant);
+                    String name = enumSampleName(cls, field, (Enum<?>)constant);
 
                     if (!res.containsKey(name)) {
                         Object[] args = new Object[genTypes.length];
@@ -548,8 +567,7 @@ public class WalSampleRecordsFactory {
     private List<DataEntry> createDataEntries(int cacheId) throws Exception {
         List<DataEntry> res = new ArrayList<>();
 
-        for (GridCacheOperation op : List.of(
-            GridCacheOperation.READ, GridCacheOperation.CREATE, GridCacheOperation.UPDATE, GridCacheOperation.DELETE)) {
+        for (GridCacheOperation op : WAL_DATA_OPS) {
             boolean del = op == GridCacheOperation.DELETE;
 
             res.add(new DataEntry(
