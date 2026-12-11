@@ -190,7 +190,11 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
         }
 
         for (String key : CTOR_ENUM_FIELDS.keySet()) {
-            String recName = key.substring(0, key.indexOf(':'));
+            int sep = key.indexOf(':');
+
+            assertTrue("Invalid CTOR_ENUM_FIELDS key format [key=" + key + ']', sep > 0);
+
+            String recName = key.substring(0, sep);
 
             assertTrue("Stale or duplicate CTOR_ENUM_FIELDS entry [key=" + key + ']',
                 !activeRecNames.contains(recName) || seenCtorEnumFields.contains(key));

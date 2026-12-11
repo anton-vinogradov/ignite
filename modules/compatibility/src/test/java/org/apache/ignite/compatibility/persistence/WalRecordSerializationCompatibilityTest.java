@@ -373,35 +373,41 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         assertSameFields(reader + " with keys", data.withKeys(),
             WalSampleRecordsFactory.fields(readWalAt(ft, data, cctx, log)));
 
-        DataRecord dataWithoutKeys = (DataRecord)readWalAt(ft, data, null, log);
-        List<DataEntry> entries = dataWithoutKeys.writeEntries();
+        WALRecord dataRecWithoutKeys = readWalAt(ft, data, null, log);
+
+        assertSameFields(reader + " without keys", data.withoutKeys(),
+            WalSampleRecordsFactory.fields(dataRecWithoutKeys));
+
+        List<DataEntry> entries = ((DataRecord)dataRecWithoutKeys).writeEntries();
         List<GridCacheOperation> expOps = WalSampleRecordsFactory.WAL_DATA_OPS;
         int opsCnt = expOps.size();
 
         assertEquals("Unexpected mixed DataRecord size", 2 * opsCnt, entries.size());
 
         for (int i = 0; i < opsCnt; i++) {
+            GridCacheOperation op = expOps.get(i);
+            boolean expNullVal = op == GridCacheOperation.DELETE;
+
             assertTrue("Expected EncryptedDataEntry marker at index " + i,
                 entries.get(i) instanceof EncryptedDataEntry);
+            assertEquals("Unexpected operation for encrypted entry",
+                op.name(), data.withKeys().get("writeEntries[" + i + "].op"));
             assertFalse("Encrypted entry must have a non-null key when decrypted with keys",
                 "null".equals(data.withKeys().get("writeEntries[" + i + "].unwrappedKey()")));
-        }
+            assertEquals("Unexpected nullability of encrypted unwrappedValue() for " + op,
+                expNullVal, "null".equals(data.withKeys().get("writeEntries[" + i + "].unwrappedValue()")));
 
-        for (int i = 0; i < opsCnt; i++) {
-            int idx = opsCnt + i;
-            DataEntry plain = entries.get(idx);
-            GridCacheOperation op = expOps.get(i);
+            int plainIdx = opsCnt + i;
 
-            assertTrue("Expected UnwrapDataEntry for plain entry at index " + idx,
-                plain instanceof UnwrapDataEntry);
-            assertEquals("Unexpected operation for plain entry", op, plain.op());
+            assertTrue("Expected UnwrapDataEntry for plain entry at index " + plainIdx,
+                entries.get(plainIdx) instanceof UnwrapDataEntry);
+            assertEquals("Unexpected operation for plain entry",
+                op.name(), data.withoutKeys().get("writeEntries[" + plainIdx + "].op"));
+            assertFalse("Plain entry must have a non-null key without keys",
+                "null".equals(data.withoutKeys().get("writeEntries[" + plainIdx + "].unwrappedKey()")));
             assertEquals("Unexpected nullability of plain unwrappedValue() for " + op,
-                op == GridCacheOperation.DELETE,
-                "null".equals(data.withoutKeys().get("writeEntries[" + idx + "].unwrappedValue()")));
+                expNullVal, "null".equals(data.withoutKeys().get("writeEntries[" + plainIdx + "].unwrappedValue()")));
         }
-
-        assertSameFields(reader + " without keys", data.withoutKeys(),
-            WalSampleRecordsFactory.fields(dataWithoutKeys));
     }
 
     /** Saves the result or failure of the action to the file so remote JVM assertions surface directly in JUnit. */

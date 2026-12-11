@@ -96,7 +96,7 @@ public class WalSampleRecordsFactory {
      * ({@code RecordSimpleName:EnumClassName}) to the virtual field name extracted by {@link #fields(WALRecord)}.
      */
     static final Map<String, String> CTOR_ENUM_FIELDS = Map.of(
-        "PartitionMetaStateRecord:" + GridDhtPartitionState.class.getName(), "partitionState()");
+        ctorEnumKey(PartitionMetaStateRecord.class, GridDhtPartitionState.class), "partitionState()");
 
     /** Ignite package. */
     static final String IGNITE_PKG = "org.apache.ignite.";
@@ -243,7 +243,7 @@ public class WalSampleRecordsFactory {
             try (Stream<Path> files = Files.walk(root)) {
                 return files
                     .map(file -> root.relativize(file).toString().replace(root.getFileSystem().getSeparator(), "."))
-                    .filter(name -> name.endsWith(ext))
+                    .filter(name -> name.startsWith(IGNITE_PKG) && name.endsWith(ext))
                     .map(name -> name.substring(0, name.length() - ext.length()))
                     .collect(Collectors.toList());
             }
