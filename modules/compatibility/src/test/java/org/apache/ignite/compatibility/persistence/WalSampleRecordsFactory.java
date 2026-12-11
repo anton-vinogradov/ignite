@@ -92,11 +92,11 @@ public class WalSampleRecordsFactory {
         GridCacheOperation.READ, GridCacheOperation.CREATE, GridCacheOperation.UPDATE, GridCacheOperation.DELETE);
 
     /**
-     * Constructor-only enums that records store in the WAL by ordinal, mapped from {@link #ctorEnumKey}
-     * ({@code RecordSimpleName:EnumClassName}) to the virtual field name extracted by {@link #extractFields(WALRecord)}.
+     * Constructor-only enums that records store in the WAL by ordinal, mapped from {@link #recordEnumKey}
+     * ({@code RecordSimpleName:EnumClassName}) to the decoded field name in {@link #recordFields(WALRecord)}.
      */
-    static final Map<String, String> CTOR_ENUM_FIELDS = Map.of(
-        ctorEnumKey(PartitionMetaStateRecord.class, GridDhtPartitionState.class), "partitionState()");
+    static final Map<String, String> CONSTRUCTOR_ENUM_FIELDS = Map.of(
+        recordEnumKey(PartitionMetaStateRecord.class, GridDhtPartitionState.class), "partitionState()");
 
     /** Ignite package. */
     static final String IGNITE_PKG = "org.apache.ignite.";
@@ -139,14 +139,14 @@ public class WalSampleRecordsFactory {
         return new WalSampleRecordsFactory(node, cacheName).createSamples();
     }
 
-    /** @return Key in {@link #CTOR_ENUM_FIELDS} for {@code enumCls} on {@code recCls}. */
-    static String ctorEnumKey(Class<?> recCls, Class<?> enumCls) {
+    /** @return Key identifying {@code enumCls} on {@code recCls} ({@code RecordSimpleName:EnumClassName}). */
+    static String recordEnumKey(Class<?> recCls, Class<?> enumCls) {
         return recCls.getSimpleName() + ':' + enumCls.getName();
     }
 
-    /** @return Sample key for {@code constant} stored under {@code field} of {@code recCls}. */
-    static String enumSampleName(Class<?> recCls, String field, Enum<?> constant) {
-        return recCls.getSimpleName() + '.' + field + '.' + constant.name();
+    /** @return Sample key for {@code constant} stored under {@code fieldName} of {@code recCls}. */
+    static String enumSampleName(Class<?> recCls, String fieldName, Enum<?> constant) {
+        return recCls.getSimpleName() + '.' + fieldName + '.' + constant.name();
     }
 
     /** @return Sample data entries for all WAL-supported {@link GridCacheOperation}s. */
@@ -159,7 +159,7 @@ public class WalSampleRecordsFactory {
      *      accounting for fields that WAL serializers normalize or do not store on disk.
      */
     static Map<String, String> fieldsAfterWalRoundTrip(WALRecord rec) throws Exception {
-        Map<String, String> res = extractFields(rec);
+        Map<String, String> res = recordFields(rec);
 
         // Match by name so rules for newer RecordType constants never trigger NoSuchFieldError on old nodes.
         switch (rec.type().name()) {
@@ -218,14 +218,14 @@ public class WalSampleRecordsFactory {
         return (WALRecord)fill(GridUnsafe.allocateInstance(cls));
     }
 
-    /** @return Field values extracted from {@code rec} by field path. */
-    static Map<String, String> extractFields(WALRecord rec) throws Exception {
+    /** @return Field values of {@code rec} by field path. */
+    static Map<String, String> recordFields(WALRecord rec) throws Exception {
         Map<String, String> res = new TreeMap<>();
 
         res.put(TYPE, String.valueOf(rec.type()));
 
         if (rec instanceof PartitionMetaStateRecord partRec) {
-            res.put(CTOR_ENUM_FIELDS.get(ctorEnumKey(PartitionMetaStateRecord.class, GridDhtPartitionState.class)),
+            res.put(CONSTRUCTOR_ENUM_FIELDS.get(recordEnumKey(PartitionMetaStateRecord.class, GridDhtPartitionState.class)),
                 String.valueOf(GridDhtPartitionState.fromOrdinal(partRec.state())));
         }
 
@@ -491,28 +491,30 @@ public class WalSampleRecordsFactory {
             .sorted(Comparator.<Constructor<?>>comparingInt(Constructor::getParameterCount).reversed())
             .toList();
 
-        for (Constructor<?> enumCtor : ctors) {
-            Class<?>[] rawTypes = enumCtor.getParameterTypes();
-            Type[] genTypes = enumCtor.getGenericParameterTypes();
+        for (Constructor<?> ctor : ctors) {
+            Class<?>[] rawTypes = ctor.getParameterTypes();
+            Type[] genTypes = ctor.getGenericParameterTypes();
 
             for (int p = 0; p < rawTypes.length; p++) {
-                String field = rawTypes[p].isEnum() ? CTOR_ENUM_FIELDS.get(ctorEnumKey(cls, rawTypes[p])) : null;
+                String fieldName = rawTypes[p].isEnum()
+                    ? CONSTRUCTOR_ENUM_FIELDS.get(recordEnumKey(cls, rawTypes[p]))
+                    : null;
 
-                if (field == null)
+                if (fieldName == null)
                     continue;
 
-                enumCtor.setAccessible(true);
+                ctor.setAccessible(true);
 
                 for (Object constant : rawTypes[p].getEnumConstants()) {
-                    String name = enumSampleName(cls, field, (Enum<?>)constant);
+                    String sampleName = enumSampleName(cls, fieldName, (Enum<?>)constant);
 
-                    if (!res.containsKey(name)) {
+                    if (!res.containsKey(sampleName)) {
                         Object[] args = new Object[genTypes.length];
 
                         for (int j = 0; j < genTypes.length; j++)
                             args[j] = j == p ? constant : value(genTypes[j]);
 
-                        res.put(name, (WALRecord)enumCtor.newInstance(args));
+                        res.put(sampleName, (WALRecord)ctor.newInstance(args));
                     }
                 }
             }
