@@ -101,10 +101,11 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     @Test
     public void testOldRecordsReadByCurrent() throws Exception {
         List<Map<String, String>> readByOld = runOnOldNode(cfg -> persistent(cfg), oldNode -> {
-            int written = writeSampleRecords(oldNode, SAMPLE_SEGMENTS).size();
+            List<String> writtenSamples = writeSampleRecords(oldNode, SAMPLE_SEGMENTS);
             List<Map<String, String>> read = readStandalone(oldNode, SAMPLE_SEGMENTS);
 
-            assertEquals("Old node read back a different number of records than it wrote", written, read.size());
+            assertEquals("Old node read back a different number of records than it wrote",
+                writtenSamples.size(), read.size());
 
             return read;
         });
@@ -117,19 +118,11 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     /** Records of an encrypted cache: read identically to the old node both without encryption keys and with them. */
     @Test
     public void testOldEncryptedRecordsReadByCurrent() throws Exception {
-        IgniteInClosure<IgniteConfiguration> encrypted = cfg -> {
-            KeystoreEncryptionSpi encSpi = new KeystoreEncryptionSpi();
-
-            encSpi.setKeyStorePath(AbstractEncryptionTest.KEYSTORE_PATH);
-            encSpi.setKeyStorePassword(AbstractEncryptionTest.KEYSTORE_PASSWORD.toCharArray());
-
-            persistent(cfg);
-
-            cfg.setEncryptionSpi(encSpi);
-        };
-
-        EncryptedRecords readByOld = runOnOldNode(encrypted, oldNode -> {
+        EncryptedRecords readByOld = runOnOldNode(cfg -> persistentEncrypted(cfg), oldNode -> {
             int written = writeEncryptedRecords(oldNode, ENCRYPTED_SEGMENTS);
+
+            // Checkpoint in the next segment so current-node startup does not replay synthetic WAL records.
+            checkpoint(oldNode);
 
             List<Map<String, String>> withKeys = readWithKeys(oldNode, ENCRYPTED_SEGMENTS);
             List<Map<String, String>> withoutKeys = readStandalone(oldNode, ENCRYPTED_SEGMENTS);
@@ -144,13 +137,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         assertSameRecords("current version without keys", readByOld.withoutKeys(), readByCurWithoutKeys);
 
-        IgniteConfiguration cfg = getConfiguration(getTestIgniteInstanceName(0));
-
-        encrypted.apply(cfg);
-
-        IgniteEx curNode = startGrid(cfg);
-
-        curNode.cluster().state(ClusterState.ACTIVE);
+        IgniteEx curNode = startCurrentEncryptedNode();
 
         List<Map<String, String>> readByCurWithKeys = readWithKeys(curNode, ENCRYPTED_SEGMENTS);
 
@@ -176,8 +163,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     }
 
     /**
-     * Writes encrypted-cache records into {@code segments} dedicated WAL segment on {@code node} and checkpoints into
-     * the next segment so they are not replayed when the current node starts.
+     * Writes encrypted-cache records into {@code segments} dedicated WAL segment on {@code node}.
      *
      * @return Number of written WAL records.
      */
@@ -201,9 +187,12 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         writeToDedicatedSegments(nodeEx, walRecords, segments);
 
-        nodeEx.context().cache().context().database().waitForCheckpoint("WAL compatibility test");
-
         return walRecords.size();
+    }
+
+    /** Forces a checkpoint on {@code node} and waits for it to finish. */
+    private static void checkpoint(Ignite node) throws IgniteCheckedException {
+        ((IgniteEx)node).context().cache().context().database().waitForCheckpoint("WAL compatibility test");
     }
 
     /** Writes {@code walRecords} into {@code segments} dedicated WAL segments starting at {@link #FIRST_SEGMENT}. */
@@ -438,6 +427,31 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         cfg.setConsistentId(CONSISTENT_ID);
         cfg.setDataStorageConfiguration(new DataStorageConfiguration()
             .setDefaultDataRegionConfiguration(new DataRegionConfiguration().setPersistenceEnabled(true)));
+    }
+
+    /** Makes the node persistent and configures keystore encryption. */
+    private static void persistentEncrypted(IgniteConfiguration cfg) {
+        KeystoreEncryptionSpi encSpi = new KeystoreEncryptionSpi();
+
+        encSpi.setKeyStorePath(AbstractEncryptionTest.KEYSTORE_PATH);
+        encSpi.setKeyStorePassword(AbstractEncryptionTest.KEYSTORE_PASSWORD.toCharArray());
+
+        persistent(cfg);
+
+        cfg.setEncryptionSpi(encSpi);
+    }
+
+    /** Starts and activates a current-version node on the shared persistent store with keystore encryption. */
+    private IgniteEx startCurrentEncryptedNode() throws Exception {
+        IgniteConfiguration cfg = getConfiguration(getTestIgniteInstanceName(0));
+
+        persistentEncrypted(cfg);
+
+        IgniteEx node = startGrid(cfg);
+
+        node.cluster().state(ClusterState.ACTIVE);
+
+        return node;
     }
 
     /** Field maps read from the encrypted WAL segment on the old node with and without encryption keys. */

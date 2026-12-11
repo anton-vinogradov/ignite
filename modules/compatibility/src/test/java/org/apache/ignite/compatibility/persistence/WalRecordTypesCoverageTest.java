@@ -99,21 +99,10 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
 
     /**
      * Each record type is logged and read back, is written by the WAL manager at a segment boundary, or is listed here.
-     * Each enum reachable from covered record classes has a sample per constant verified at its exact field.
      */
     @Test
     public void testAllRecordTypesAreCovered() throws Exception {
-        IgniteEx node = startGrid(0);
-
-        List<String> names = writeSampleRecords(node, SAMPLE_SEGMENTS);
-        List<Map<String, String>> records = readStandalone(node, SAMPLE_SEGMENTS);
-
-        assertEquals("Unexpected sample record count read from WAL", names.size(), records.size());
-
-        Map<String, Map<String, String>> logged = new HashMap<>();
-
-        for (int i = 0; i < names.size(); i++)
-            logged.put(names.get(i), records.get(i));
+        Map<String, Map<String, String>> logged = writeAndReadSamples();
 
         for (RecordType type : RecordType.values()) {
             boolean covered = type == RecordType.HEADER_RECORD || type == RecordType.SWITCH_SEGMENT_RECORD
@@ -125,6 +114,12 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
             assertTrue("WAL record type is not covered: give it a record class, or list it in this test [type=" + type + ']',
                 covered || NOT_WRITTEN.contains(type.name()) || NO_CLASS.contains(type) || ENCRYPTED.contains(type));
         }
+    }
+
+    /** Each enum reachable from covered record classes has a sample per constant verified at its exact field. */
+    @Test
+    public void testAllRecordEnumsAreCovered() throws Exception {
+        Map<String, Map<String, String>> logged = writeAndReadSamples();
 
         Set<String> expectedOps = EnumSet.complementOf(NOT_WRITTEN_OPS).stream()
             .map(Enum::name)
@@ -173,6 +168,23 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
                 assertEnumFieldCovered(logged, recCls, enumCls, fieldName);
             }
         }
+    }
+
+    /** Writes all generated samples to WAL on a local node and reads them back standalone, indexed by sample name. */
+    private Map<String, Map<String, String>> writeAndReadSamples() throws Exception {
+        IgniteEx node = startGrid(0);
+
+        List<String> names = writeSampleRecords(node, SAMPLE_SEGMENTS);
+        List<Map<String, String>> records = readStandalone(node, SAMPLE_SEGMENTS);
+
+        assertEquals("Unexpected sample record count read from WAL", names.size(), records.size());
+
+        Map<String, Map<String, String>> logged = new HashMap<>();
+
+        for (int i = 0; i < names.size(); i++)
+            logged.put(names.get(i), records.get(i));
+
+        return logged;
     }
 
     /** Verifies that every constant of {@code enumCls} has a sample whose {@code fieldName} equals the constant name. */
