@@ -30,10 +30,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
 import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
+import org.apache.ignite.internal.pagemem.wal.record.WALRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
 import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.CacheObjectValueContext;
@@ -43,9 +45,10 @@ import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Test;
 
 import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.SAMPLE_SEGMENTS;
+import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.createSampleRecords;
 import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.persistent;
-import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.readStandalone;
-import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.writeSampleRecords;
+import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.readWithoutNode;
+import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.writeToWal;
 import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.CONSTRUCTOR_ENUM_FIELDS;
 import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.IGNITE_PKG;
 import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.NOT_WRITTEN;
@@ -170,19 +173,25 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
         }
     }
 
-    /** Writes all generated samples to WAL on a local node and reads them back standalone, indexed by sample name. */
+    /** Writes all generated samples to WAL on a local node and reads them back without a node, indexed by sample name. */
     private Map<String, Map<String, String>> writeAndReadSamples() throws Exception {
         IgniteEx node = startGrid(0);
 
-        List<String> sampleNames = writeSampleRecords(node, SAMPLE_SEGMENTS);
-        List<Map<String, String>> records = readStandalone(node, SAMPLE_SEGMENTS);
+        node.cluster().state(ClusterState.ACTIVE);
 
-        assertEquals("Unexpected sample record count read from WAL", sampleNames.size(), records.size());
+        Map<String, WALRecord> samples = createSampleRecords(node);
+
+        writeToWal(node, samples.values(), SAMPLE_SEGMENTS);
+
+        List<Map<String, String>> records = readWithoutNode(SAMPLE_SEGMENTS);
+
+        assertEquals("Unexpected sample record count read from WAL", samples.size(), records.size());
 
         Map<String, Map<String, String>> readSamples = new HashMap<>();
+        int idx = 0;
 
-        for (int i = 0; i < sampleNames.size(); i++)
-            readSamples.put(sampleNames.get(i), records.get(i));
+        for (String name : samples.keySet())
+            readSamples.put(name, records.get(idx++));
 
         return readSamples;
     }
