@@ -22,11 +22,15 @@ import java.lang.reflect.Field;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.lang.reflect.WildcardType;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
 import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
@@ -42,6 +46,8 @@ import static org.apache.ignite.compatibility.persistence.WalRecordSerialization
 import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.persistent;
 import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.IGNITE_PKG;
 import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.NOT_WRITTEN;
+import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.TYPE;
+import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.enumSampleName;
 
 /**
  * Checks that {@link WalRecordSerializationCompatibilityTest} covers every WAL record type and every constant of all
@@ -91,7 +97,7 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
 
     /**
      * Each record type is logged and read back, is written by the WAL manager at a segment boundary, or is listed here.
-     * Each constant of every enum reachable from covered record classes has a sample that carries the constant by name.
+     * Each enum reachable from covered record classes has a dedicated field path carrying every constant by name.
      */
     @Test
     public void testAllRecordTypesAreCovered() throws Exception {
@@ -108,6 +114,10 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
                 covered || NOT_WRITTEN.contains(type.name()) || NO_CLASS.contains(type) || ENCRYPTED.contains(type));
         }
 
+        Set<String> expectedOps = EnumSet.complementOf(EnumSet.copyOf(NOT_WRITTEN_OPS)).stream()
+            .map(Enum::name)
+            .collect(Collectors.toSet());
+
         for (Map.Entry<RecordType, Class<?>> e : WalSampleRecordsFactory.recordClasses().entrySet()) {
             RecordType type = e.getKey();
             Class<?> recCls = e.getValue();
@@ -115,26 +125,72 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
             if (type == RecordType.HEADER_RECORD || type == RecordType.SWITCH_SEGMENT_RECORD)
                 continue;
 
+            List<Class<? extends Enum<?>>> dedicatedEnums = new ArrayList<>();
+            List<Set<String>> candidatePaths = new ArrayList<>();
+
             for (Class<? extends Enum<?>> enumCls : recordEnums(recCls)) {
-                for (Enum<?> constant : enumCls.getEnumConstants()) {
-                    if (DataRecord.class.isAssignableFrom(recCls) && enumCls == GridCacheOperation.class) {
-                        Map<String, String> sample = logged.get(type.name());
-                        boolean hasOp = sample != null && sample.containsValue(constant.name());
+                if (DataRecord.class.isAssignableFrom(recCls) && enumCls == GridCacheOperation.class) {
+                    Map<String, String> sample = logged.get(type.name());
 
-                        assertEquals("Unexpected WAL coverage of GridCacheOperation [record=" +
-                            recCls.getSimpleName() + ", op=" + constant + ']',
-                            !NOT_WRITTEN_OPS.contains(constant), hasOp);
-                    }
-                    else {
-                        Map<String, String> sample = logged.get(recCls.getSimpleName() + '.' + constant.name());
+                    assertNotNull("No sample for record type [type=" + type + ']', sample);
 
-                        assertTrue("No sample names the enum constant [record=" + recCls.getSimpleName() +
-                            ", enum=" + enumCls.getSimpleName() + ", constant=" + constant + ']',
-                            sample != null && sample.containsValue(constant.name()));
-                    }
+                    Set<String> actualOps = sample.entrySet().stream()
+                        .filter(fld -> fld.getKey().endsWith(".op"))
+                        .map(Map.Entry::getValue)
+                        .collect(Collectors.toSet());
+
+                    assertEquals("Unexpected WAL coverage of GridCacheOperation [record=" +
+                        recCls.getSimpleName() + ']', expectedOps, actualOps);
+
+                    continue;
                 }
+
+                Enum<?>[] constants = enumCls.getEnumConstants();
+
+                assertTrue("Enum has no constants [enum=" + enumCls.getName() + ']', constants.length > 0);
+
+                for (Enum<?> constant : constants) {
+                    assertNotNull("No sample for enum constant [record=" + recCls.getSimpleName() +
+                        ", enum=" + enumCls.getName() + ", constant=" + constant + ']',
+                        logged.get(enumSampleName(recCls, enumCls, constant)));
+                }
+
+                Map<String, String> firstSample = logged.get(enumSampleName(recCls, enumCls, constants[0]));
+
+                Set<String> paths = firstSample.keySet().stream()
+                    .filter(path -> !TYPE.equals(path))
+                    .filter(path -> Arrays.stream(constants).allMatch(
+                        c -> c.name().equals(logged.get(enumSampleName(recCls, enumCls, c)).get(path))))
+                    .collect(Collectors.toSet());
+
+                assertFalse("No field carries all constants of enum [record=" + recCls.getSimpleName() +
+                    ", enum=" + enumCls.getName() + ']', paths.isEmpty());
+
+                dedicatedEnums.add(enumCls);
+                candidatePaths.add(paths);
+            }
+
+            assertTrue("Enums share the same field instead of having dedicated fields [record=" +
+                recCls.getSimpleName() + ", enums=" + dedicatedEnums + ']',
+                hasDistinctPaths(candidatePaths, 0, new HashSet<>()));
+        }
+    }
+
+    /** @return {@code true} if each candidate set can be assigned its own distinct field path. */
+    private static boolean hasDistinctPaths(List<Set<String>> candidates, int idx, Set<String> used) {
+        if (idx == candidates.size())
+            return true;
+
+        for (String path : candidates.get(idx)) {
+            if (used.add(path)) {
+                if (hasDistinctPaths(candidates, idx + 1, used))
+                    return true;
+
+                used.remove(path);
             }
         }
+
+        return false;
     }
 
     /** @return All enum types reachable from {@code recCls} fields or constructors. */

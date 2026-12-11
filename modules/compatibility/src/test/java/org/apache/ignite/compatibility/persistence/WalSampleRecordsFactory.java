@@ -52,6 +52,7 @@ import org.apache.ignite.internal.pagemem.FullPageId;
 import org.apache.ignite.internal.pagemem.wal.record.CacheState;
 import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
 import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
+import org.apache.ignite.internal.pagemem.wal.record.UnwrapDataEntry;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
 import org.apache.ignite.internal.pagemem.wal.record.delta.PartitionMetaStateRecord;
@@ -121,10 +122,15 @@ public class WalSampleRecordsFactory {
 
     /**
      * @return Samples by name in the order to log them: the record type name for the sample of a record class,
-     *      {@code RecordClass.CONSTANT} for the sample of an enum constant accepted by record fields or constructors.
+     *      {@link #enumSampleName} for the sample of an enum constant accepted by record fields or constructors.
      */
     static Map<String, WALRecord> samples(IgniteEx node, String cacheName) throws Exception {
         return new WalSampleRecordsFactory(node, cacheName).createSamples();
+    }
+
+    /** @return Sample key for {@code constant} of {@code enumCls} on {@code recCls}. */
+    static String enumSampleName(Class<?> recCls, Class<?> enumCls, Enum<?> constant) {
+        return recCls.getSimpleName() + '.' + enumCls.getName() + '.' + constant.name();
     }
 
     /** @return Sample data entries for all WAL-supported {@link GridCacheOperation}s. */
@@ -177,7 +183,12 @@ public class WalSampleRecordsFactory {
             if (type == null || NOT_WRITTEN.contains(type.name()))
                 continue;
 
-            res.put(type, cls);
+            Class<?> prev = res.put(type, cls);
+
+            if (prev != null) {
+                throw new IgniteException("Duplicate WAL record classes for type [type=" + type +
+                    ", first=" + prev.getName() + ", second=" + cls.getName() + ']');
+            }
         }
 
         return res;
@@ -394,12 +405,30 @@ public class WalSampleRecordsFactory {
             if (!obj.getClass().getName().startsWith(IGNITE_PKG))
                 throw new IgniteException("No rule to tell the value of a field [field=" + path + ", type=" + obj.getClass() + ']');
 
+            if (obj instanceof DataEntry entry) {
+                Object key = entry instanceof UnwrapDataEntry unwrap
+                    ? unwrap.unwrappedKey()
+                    : entry.key() == null ? null : entry.key().value(null, false);
+
+                Object val = entry instanceof UnwrapDataEntry unwrap
+                    ? unwrap.unwrappedValue()
+                    : entry.value() == null ? null : entry.value().value(null, false);
+
+                addFields(key, subPath(path, "unwrappedKey()"), res);
+                addFields(val, subPath(path, "unwrappedValue()"), res);
+            }
+
             for (Field fld : instanceFields(obj.getClass())) {
                 Object val = obj instanceof DataRecord rec && fld.getType() == Object.class ? rec.writeEntries() : fld.get(obj);
 
-                addFields(val, path.isEmpty() ? fld.getName() : path + '.' + fld.getName(), res);
+                addFields(val, subPath(path, fld.getName()), res);
             }
         }
+    }
+
+    /** @return Nested field path under {@code parent}. */
+    private static String subPath(String parent, String child) {
+        return parent.isEmpty() ? child : parent + '.' + child;
     }
 
     /** @return Generated samples for all writable record classes and their enum constants. */
@@ -429,7 +458,7 @@ public class WalSampleRecordsFactory {
                 continue;
 
             for (Object constant : fld.getType().getEnumConstants()) {
-                String name = cls.getSimpleName() + '.' + ((Enum<?>)constant).name();
+                String name = enumSampleName(cls, fld.getType(), (Enum<?>)constant);
                 WALRecord rec = create(cls);
 
                 fld.set(rec, constant);
@@ -438,33 +467,32 @@ public class WalSampleRecordsFactory {
             }
         }
 
-        Constructor<?> enumCtor = Arrays.stream(cls.getDeclaredConstructors())
+        List<Constructor<?>> enumCtors = Arrays.stream(cls.getDeclaredConstructors())
             .filter(c -> Arrays.stream(c.getParameterTypes()).anyMatch(Class::isEnum))
-            .max(Comparator.comparingInt(Constructor::getParameterCount))
-            .orElse(null);
+            .sorted(Comparator.<Constructor<?>>comparingInt(Constructor::getParameterCount).reversed())
+            .toList();
 
-        if (enumCtor == null)
-            return;
+        for (Constructor<?> enumCtor : enumCtors) {
+            enumCtor.setAccessible(true);
 
-        enumCtor.setAccessible(true);
+            Class<?>[] rawTypes = enumCtor.getParameterTypes();
+            Type[] genTypes = enumCtor.getGenericParameterTypes();
 
-        Class<?>[] rawTypes = enumCtor.getParameterTypes();
-        Type[] genTypes = enumCtor.getGenericParameterTypes();
+            for (int p = 0; p < rawTypes.length; p++) {
+                if (!rawTypes[p].isEnum())
+                    continue;
 
-        for (int p = 0; p < rawTypes.length; p++) {
-            if (!rawTypes[p].isEnum())
-                continue;
+                for (Object constant : rawTypes[p].getEnumConstants()) {
+                    String name = enumSampleName(cls, rawTypes[p], (Enum<?>)constant);
 
-            for (Object constant : rawTypes[p].getEnumConstants()) {
-                String name = cls.getSimpleName() + '.' + ((Enum<?>)constant).name();
+                    if (!res.containsKey(name)) {
+                        Object[] args = new Object[genTypes.length];
 
-                if (!res.containsKey(name)) {
-                    Object[] args = new Object[genTypes.length];
+                        for (int j = 0; j < genTypes.length; j++)
+                            args[j] = j == p ? constant : value(genTypes[j]);
 
-                    for (int j = 0; j < genTypes.length; j++)
-                        args[j] = j == p ? constant : value(genTypes[j]);
-
-                    res.put(name, (WALRecord)enumCtor.newInstance(args));
+                        res.put(name, (WALRecord)enumCtor.newInstance(args));
+                    }
                 }
             }
         }

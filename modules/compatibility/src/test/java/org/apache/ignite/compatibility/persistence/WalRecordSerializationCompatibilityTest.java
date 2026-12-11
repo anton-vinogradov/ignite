@@ -137,7 +137,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         stopAllGrids();
 
-        LoggedRecord[] logged = loadResult(file);
+        EncryptedRecords logged = loadResult(file);
 
         IgniteConfiguration cfg = getConfiguration(getTestIgniteInstanceName(0));
 
@@ -275,7 +275,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
      *
      * @return Positions and expected field maps of the logged encrypted records.
      */
-    private static LoggedRecord[] logEncryptedRecords(IgniteEx node) throws Exception {
+    private static EncryptedRecords logEncryptedRecords(IgniteEx node) throws Exception {
         node.cluster().state(ClusterState.ACTIVE);
 
         node.getOrCreateCache(new CacheConfiguration<>(CACHE_NAME).setEncryptionEnabled(true));
@@ -299,7 +299,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         withoutKeysEntries.addAll(plainEntries);
 
-        LoggedRecord[] res = {
+        EncryptedRecords res = new EncryptedRecords(
             logToWal(
                 node,
                 new PartitionMetaStateRecord(encCacheId, 1, OWNING, 0),
@@ -310,7 +310,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
                 new DataRecord(entries, 1_000L),
                 new DataRecord(withoutKeysEntries, 1_000L)
             )
-        };
+        );
 
         GridCacheSharedContext<?, ?> cctx = node.context().cache().context();
 
@@ -342,17 +342,34 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         return new LoggedRecord(ptr.index(), ptr.fileOffset(), withKeys, withoutKeys);
     }
 
-    /** Verifies reading each logged encrypted record both with encryption keys ({@code cctx}) and without them. */
+    /** Verifies reading both logged encrypted records with encryption keys ({@code cctx}) and without them. */
     private static void verifyEncryptedRecords(
         String reader,
         NodeFileTree ft,
-        LoggedRecord[] logged,
+        EncryptedRecords logged,
         GridCacheSharedContext<?, ?> cctx,
         IgniteLogger log
     ) throws Exception {
-        assertFalse("No encrypted WAL records were logged", logged.length == 0);
+        LoggedRecord partState = logged.partState();
+        LoggedRecord data = logged.data();
 
-        for (LoggedRecord rec : logged) {
+        assertEquals("PART_META_UPDATE_STATE", partState.withKeys().get(WalSampleRecordsFactory.TYPE));
+        assertEquals("ENCRYPTED_RECORD", partState.withoutKeys().get(WalSampleRecordsFactory.TYPE));
+
+        assertEquals("DATA_RECORD_V2", data.withKeys().get(WalSampleRecordsFactory.TYPE));
+        assertEquals("DATA_RECORD_V2", data.withoutKeys().get(WalSampleRecordsFactory.TYPE));
+
+        int entryCnt = Integer.parseInt(data.withoutKeys().get("writeEntries.size"));
+
+        assertTrue("Mixed encrypted DataRecord must contain entries", entryCnt >= 2);
+        assertFalse("First entry must be decrypted with keys",
+            "null".equals(data.withKeys().get("writeEntries[0].unwrappedKey()")));
+        assertEquals("First entry must be an encrypted placeholder without keys",
+            "null", data.withoutKeys().get("writeEntries[0].unwrappedKey()"));
+        assertFalse("Last entry must remain unwrapped plain data without keys",
+            "null".equals(data.withoutKeys().get("writeEntries[" + (entryCnt - 1) + "].unwrappedKey()")));
+
+        for (LoggedRecord rec : List.of(partState, data)) {
             assertSameFields(reader + " with keys", rec.withKeys(),
                 WalSampleRecordsFactory.fields(readWalAt(ft, rec, cctx, log)));
 
@@ -450,6 +467,9 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         cfg.setDataStorageConfiguration(new DataStorageConfiguration()
             .setDefaultDataRegionConfiguration(new DataRegionConfiguration().setPersistenceEnabled(true)));
     }
+
+    /** Logged encrypted cache records covering {@code ENCRYPTED_RECORD_V2} and {@code ENCRYPTED_DATA_RECORD_V3}. */
+    private record EncryptedRecords(LoggedRecord partState, LoggedRecord data) implements Serializable {}
 
     /** Position of a logged encrypted record and its expected fields when read with and without encryption keys. */
     private record LoggedRecord(
