@@ -271,9 +271,9 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     }
 
     /**
-     * Generates records for an encrypted cache (including a mixed {@link DataRecord} with both encrypted and plain
-     * entries), captures expected fields for reading with and without keys before logging, writes them to the WAL,
-     * and verifies both read modes on {@code node} itself.
+     * Generates records for an encrypted cache (including a mixed {@link DataRecord} with encrypted and plain
+     * entries), captures their expected fields before logging, writes them to the WAL, and verifies reading them
+     * with and without keys on {@code node} itself.
      *
      * @return Positions and expected field maps of the logged encrypted records.
      */
@@ -283,35 +283,12 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         node.getOrCreateCache(new CacheConfiguration<>(CACHE_NAME).setEncryptionEnabled(true));
         node.getOrCreateCache(PLAIN_CACHE_NAME);
 
-        int encCacheId = CU.cacheId(CACHE_NAME);
-
-        List<DataEntry> encEntries = WalSampleRecordsFactory.dataEntries(node, CACHE_NAME);
-        List<DataEntry> plainEntries = WalSampleRecordsFactory.dataEntries(node, PLAIN_CACHE_NAME);
-
-        List<DataEntry> entries = new ArrayList<>(encEntries);
-        entries.addAll(plainEntries);
-
-        List<DataEntry> withoutKeysEntries = new ArrayList<>(entries.size());
-
-        // Without keys, the reader replaces each encrypted entry with an empty EncryptedDataEntry placeholder.
-        for (int i = 0; i < encEntries.size(); i++) {
-            withoutKeysEntries.add(
-                new DataEntry(0, null, null, GridCacheOperation.READ, null, null, 0, 0, 0, DataEntry.EMPTY_FLAGS));
-        }
-
-        withoutKeysEntries.addAll(plainEntries);
+        List<DataEntry> entries = new ArrayList<>(WalSampleRecordsFactory.dataEntries(node, CACHE_NAME));
+        entries.addAll(WalSampleRecordsFactory.dataEntries(node, PLAIN_CACHE_NAME));
 
         EncryptedRecords res = new EncryptedRecords(
-            logToWal(
-                node,
-                new PartitionMetaStateRecord(encCacheId, 1, OWNING, 0),
-                new EncryptedRecord(encCacheId, RecordType.PART_META_UPDATE_STATE)
-            ),
-            logToWal(
-                node,
-                new DataRecord(entries, 1_000L),
-                new DataRecord(withoutKeysEntries, 1_000L)
-            )
+            logToWal(node, new PartitionMetaStateRecord(CU.cacheId(CACHE_NAME), 1, OWNING, 0)),
+            logToWal(node, new DataRecord(entries, 1_000L))
         );
 
         GridCacheSharedContext<?, ?> cctx = node.context().cache().context();
@@ -330,10 +307,9 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         return res;
     }
 
-    /** Captures expected fields before logging, writes and flushes {@code rec} to the WAL. */
-    private static LoggedRecord logToWal(IgniteEx node, WALRecord rec, WALRecord withoutKeysRec) throws Exception {
-        Map<String, String> withKeys = WalSampleRecordsFactory.expectedFields(rec);
-        Map<String, String> withoutKeys = WalSampleRecordsFactory.fields(withoutKeysRec);
+    /** Captures expected fields before logging, then writes and flushes {@code rec} to the WAL. */
+    private static LoggedRecord logToWal(IgniteEx node, WALRecord rec) throws Exception {
+        Map<String, String> fields = WalSampleRecordsFactory.expectedFields(rec);
 
         GridCacheSharedContext<?, ?> cctx = node.context().cache().context();
 
@@ -341,7 +317,7 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
 
         cctx.wal().flush(ptr, true);
 
-        return new LoggedRecord(ptr.index(), ptr.fileOffset(), withKeys, withoutKeys);
+        return new LoggedRecord(ptr.index(), ptr.fileOffset(), fields);
     }
 
     /** Verifies reading both logged encrypted records with encryption keys ({@code cctx}) and without them. */
@@ -355,59 +331,80 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
         LoggedRecord partState = logged.partState();
         LoggedRecord data = logged.data();
 
-        assertEquals("PART_META_UPDATE_STATE", partState.withKeys().get(WalSampleRecordsFactory.TYPE));
-        assertEquals("ENCRYPTED_RECORD", partState.withoutKeys().get(WalSampleRecordsFactory.TYPE));
+        assertEquals("PART_META_UPDATE_STATE", partState.fields().get(WalSampleRecordsFactory.TYPE));
+        assertEquals("DATA_RECORD_V2", data.fields().get(WalSampleRecordsFactory.TYPE));
 
-        assertEquals("DATA_RECORD_V2", data.withKeys().get(WalSampleRecordsFactory.TYPE));
-        assertEquals("DATA_RECORD_V2", data.withoutKeys().get(WalSampleRecordsFactory.TYPE));
-
-        assertSameFields(reader + " with keys", partState.withKeys(),
+        assertSameFields(reader + " with keys", partState.fields(),
             WalSampleRecordsFactory.fields(readWalAt(ft, partState, cctx, log)));
+        assertSameFields(reader + " with keys", data.fields(),
+            WalSampleRecordsFactory.fields(readWalAt(ft, data, cctx, log)));
 
         WALRecord partWithoutKeys = readWalAt(ft, partState, null, log);
 
         assertTrue("Expected EncryptedRecord without keys", partWithoutKeys instanceof EncryptedRecord);
-        assertSameFields(reader + " without keys", partState.withoutKeys(),
-            WalSampleRecordsFactory.fields(partWithoutKeys));
 
-        assertSameFields(reader + " with keys", data.withKeys(),
-            WalSampleRecordsFactory.fields(readWalAt(ft, data, cctx, log)));
+        EncryptedRecord encPart = (EncryptedRecord)partWithoutKeys;
 
-        WALRecord dataRecWithoutKeys = readWalAt(ft, data, null, log);
+        assertEquals(CU.cacheId(CACHE_NAME), encPart.groupId());
+        assertEquals(RecordType.PART_META_UPDATE_STATE, encPart.plainRecordType());
 
-        assertSameFields(reader + " without keys", data.withoutKeys(),
-            WalSampleRecordsFactory.fields(dataRecWithoutKeys));
+        WALRecord dataWithoutKeys = readWalAt(ft, data, null, log);
 
-        List<DataEntry> entries = ((DataRecord)dataRecWithoutKeys).writeEntries();
+        assertTrue("Expected DataRecord without keys", dataWithoutKeys instanceof DataRecord);
+
+        List<DataEntry> entries = ((DataRecord)dataWithoutKeys).writeEntries();
         List<GridCacheOperation> expOps = WalSampleRecordsFactory.WAL_DATA_OPS;
         int opsCnt = expOps.size();
 
         assertEquals("Unexpected mixed DataRecord size", 2 * opsCnt, entries.size());
 
+        Map<String, String> expectedPlainFields = new LinkedHashMap<>(data.fields());
+
         for (int i = 0; i < opsCnt; i++) {
             GridCacheOperation op = expOps.get(i);
             boolean expNullVal = op == GridCacheOperation.DELETE;
 
-            assertTrue("Expected EncryptedDataEntry marker at index " + i,
-                entries.get(i) instanceof EncryptedDataEntry);
+            assertEmptyEncryptedEntry(entries.get(i));
             assertEquals("Unexpected operation for encrypted entry",
-                op.name(), data.withKeys().get("writeEntries[" + i + "].op"));
+                op.name(), data.fields().get("writeEntries[" + i + "].op"));
             assertFalse("Encrypted entry must have a non-null key when decrypted with keys",
-                "null".equals(data.withKeys().get("writeEntries[" + i + "].unwrappedKey()")));
+                "null".equals(data.fields().get("writeEntries[" + i + "].unwrappedKey()")));
             assertEquals("Unexpected nullability of encrypted unwrappedValue() for " + op,
-                expNullVal, "null".equals(data.withKeys().get("writeEntries[" + i + "].unwrappedValue()")));
+                expNullVal, "null".equals(data.fields().get("writeEntries[" + i + "].unwrappedValue()")));
+
+            String encPrefix = "writeEntries[" + i + "].";
+
+            expectedPlainFields.keySet().removeIf(path -> path.startsWith(encPrefix));
 
             int plainIdx = opsCnt + i;
 
             assertTrue("Expected UnwrapDataEntry for plain entry at index " + plainIdx,
                 entries.get(plainIdx) instanceof UnwrapDataEntry);
             assertEquals("Unexpected operation for plain entry",
-                op.name(), data.withoutKeys().get("writeEntries[" + plainIdx + "].op"));
+                op.name(), data.fields().get("writeEntries[" + plainIdx + "].op"));
             assertFalse("Plain entry must have a non-null key without keys",
-                "null".equals(data.withoutKeys().get("writeEntries[" + plainIdx + "].unwrappedKey()")));
+                "null".equals(data.fields().get("writeEntries[" + plainIdx + "].unwrappedKey()")));
             assertEquals("Unexpected nullability of plain unwrappedValue() for " + op,
-                expNullVal, "null".equals(data.withoutKeys().get("writeEntries[" + plainIdx + "].unwrappedValue()")));
+                expNullVal, "null".equals(data.fields().get("writeEntries[" + plainIdx + "].unwrappedValue()")));
         }
+
+        assertSameFields(reader + " without keys", expectedPlainFields,
+            WalSampleRecordsFactory.fields(dataWithoutKeys));
+    }
+
+    /** Verifies that an encrypted {@link DataEntry} read without keys is an empty {@link EncryptedDataEntry} marker. */
+    private static void assertEmptyEncryptedEntry(DataEntry entry) {
+        assertTrue("Expected EncryptedDataEntry marker, got " + entry.getClass(), entry instanceof EncryptedDataEntry);
+        assertEquals(0, entry.cacheId());
+        assertNull(entry.key());
+        assertNull(entry.value());
+        assertEquals(GridCacheOperation.READ, entry.op());
+        assertNull(entry.nearXidVersion());
+        assertNull(entry.writeVersion());
+        assertEquals(0L, entry.expireTime());
+        assertEquals(0, entry.partitionId());
+        assertEquals(0L, entry.partitionCounter());
+        assertEquals(DataEntry.EMPTY_FLAGS, entry.flags());
     }
 
     /** Saves the result or failure of the action to the file so remote JVM assertions surface directly in JUnit. */
@@ -503,11 +500,6 @@ public class WalRecordSerializationCompatibilityTest extends IgnitePersistenceCo
     /** Logged encrypted cache records covering {@code ENCRYPTED_RECORD_V2} and {@code ENCRYPTED_DATA_RECORD_V3}. */
     private record EncryptedRecords(LoggedRecord partState, LoggedRecord data) implements Serializable {}
 
-    /** Position of a logged encrypted record and its expected fields when read with and without encryption keys. */
-    private record LoggedRecord(
-        long idx,
-        int off,
-        Map<String, String> withKeys,
-        Map<String, String> withoutKeys
-    ) implements Serializable {}
+    /** Position of a logged record and its expected fields. */
+    private record LoggedRecord(long idx, int off, Map<String, String> fields) implements Serializable {}
 }
