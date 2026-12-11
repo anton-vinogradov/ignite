@@ -154,12 +154,15 @@ public class WalSampleRecordsFactory {
         return new WalSampleRecordsFactory(node, cacheName).entries;
     }
 
-    /** @return Field values of {@code generated} normalized for an unencrypted WAL round-trip. */
-    static Map<String, String> expectedWalFields(WALRecord generated) throws Exception {
-        Map<String, String> res = extractFields(generated);
+    /**
+     * @return Field values that {@code rec} will have after an unencrypted WAL write-and-read round-trip,
+     *      accounting for fields that WAL serializers normalize or do not store on disk.
+     */
+    static Map<String, String> fieldsAfterWalRoundTrip(WALRecord rec) throws Exception {
+        Map<String, String> res = extractFields(rec);
 
         // Match by name so rules for newer RecordType constants never trigger NoSuchFieldError on old nodes.
-        switch (generated.type().name()) {
+        switch (rec.type().name()) {
             // RecordDataV2Serializer reads CDC_DATA_RECORD back into base DataRecord (type DATA_RECORD_V2).
             case "CDC_DATA_RECORD" -> res.put(TYPE, "DATA_RECORD_V2");
 
