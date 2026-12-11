@@ -23,12 +23,15 @@ import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.lang.reflect.WildcardType;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.apache.ignite.configuration.IgniteConfiguration;
+import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
 import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
 import org.apache.ignite.internal.pagemem.wal.record.WALRecord.RecordType;
@@ -39,8 +42,10 @@ import org.apache.ignite.internal.processors.cache.persistence.tree.io.PageIO;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Test;
 
-import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.logSampleRecords;
+import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.SAMPLE_SEGMENTS;
 import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.persistent;
+import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.readStandalone;
+import static org.apache.ignite.compatibility.persistence.WalRecordSerializationCompatibilityTest.writeSampleRecords;
 import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.CONSTRUCTOR_ENUM_FIELDS;
 import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.IGNITE_PKG;
 import static org.apache.ignite.compatibility.persistence.WalSampleRecordsFactory.NOT_WRITTEN;
@@ -98,7 +103,17 @@ public class WalRecordTypesCoverageTest extends GridCommonAbstractTest {
      */
     @Test
     public void testAllRecordTypesAreCovered() throws Exception {
-        Map<String, Map<String, String>> logged = logSampleRecords(startGrid(0));
+        IgniteEx node = startGrid(0);
+
+        List<String> names = writeSampleRecords(node, SAMPLE_SEGMENTS);
+        List<Map<String, String>> records = readStandalone(node, SAMPLE_SEGMENTS);
+
+        assertEquals("Unexpected sample record count read from WAL", names.size(), records.size());
+
+        Map<String, Map<String, String>> logged = new HashMap<>();
+
+        for (int i = 0; i < names.size(); i++)
+            logged.put(names.get(i), records.get(i));
 
         for (RecordType type : RecordType.values()) {
             boolean covered = type == RecordType.HEADER_RECORD || type == RecordType.SWITCH_SEGMENT_RECORD
