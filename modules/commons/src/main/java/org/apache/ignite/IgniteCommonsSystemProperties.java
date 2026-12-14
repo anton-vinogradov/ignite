@@ -205,7 +205,7 @@ public class IgniteCommonsSystemProperties {
     public static final String IGNITE_NO_SELECTOR_OPTS = "IGNITE_NO_SELECTOR_OPTS";
 
     /** Default IO balance period. */
-    public static final int DFLT_IO_BALANCE_PERIOD = 5000;
+    public static final int DFLT_IO_BALANCE_PERIOD = 6000;
 
     /** */
     @SystemProperty(value = "IO balance period in milliseconds", type = Long.class,
